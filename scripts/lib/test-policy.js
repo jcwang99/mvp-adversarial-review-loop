@@ -427,7 +427,7 @@ function sameRunLog(project, first, second) {
 
 // Inspect only registered reports. An agent can copy a run to the expected
 // destination, so compare the runner ID as well as path aliases.
-function* findingLogs(project, data, pendingFix) {
+function* findingLogs(project, data, { pendingFix, pendingAttempt } = {}) {
   for (const item of data?.findings || []) {
     if (!item.evidence_dir) continue;
     function report(name, heading) {
@@ -440,13 +440,22 @@ function* findingLogs(project, data, pendingFix) {
       yield green?.fast_suite?.log;
       if (green?.quality_checks?.status === "pass") yield green.quality_checks.log;
     }
+    const attempts = item.verification_attempts || 0;
+    for (let n = 1; n <= attempts + Number(item === pendingAttempt); n++) {
+      const name = n > attempts ? "verification-result.md" : `verification-attempt-${n}.md`;
+      const attempt = report(name, "Reviewctl Verification Evidence");
+      // A blocked attempt may have no log. Full runs name the same log twice.
+      for (const log of new Set([attempt?.regression?.log, attempt?.full_test_suite?.log])) {
+        if (typeof log === "string" && log.trim()) yield log;
+      }
+    }
     if (item.verification === "pass") {
       yield report("verification-result.md", "Reviewctl Verification Evidence")?.regression?.log;
     }
   }
 }
 
-function validateFindingLogs(project, state, data, policy, errors, pendingFix) {
+function validateFindingLogs(project, state, data, policy, errors, pending) {
   if (!data.findings.length) return;
   const index = logIndex(project);
   index(policy?.baselineLog);
@@ -457,7 +466,7 @@ function validateFindingLogs(project, state, data, policy, errors, pendingFix) {
       if (!gate?.reused_from) index(gate?.run?.log);
     }
   }
-  for (const log of findingLogs(project, data, pendingFix)) {
+  for (const log of findingLogs(project, data, pending)) {
     if (index(log)) errors.push(`每项实现和验证必须使用独立运行的日志，发现重复引用：${log}`);
   }
 }

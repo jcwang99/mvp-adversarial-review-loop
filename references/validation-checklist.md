@@ -11,7 +11,7 @@
 | adjudication | 核对来源和独立重放。`record-finding` 登记标准 ID。上一轮及更早的 deferred 逐条 `record-deferred-review --id ID --action continue\|include\|reject --reason TEXT`。include/reject 同步原裁决，reject 需要新反证。 |
 | repair | 从裁决或验证阶段用 `advance --to repair --finding ID` 选待修项。已在 repair 且当前项终结时用 `next-finding --finding ID`。提交前 `guard-commit`，提交后 `record-implementation`，再 `advance --to verification`。 |
 | verification | 主代理用 `record-verification` 登记独立验证结果，再转移阶段。失败重修须重新登记实现，阻塞按[阶段手册 §4](phase-playbooks.md)处理。全部终结后 `advance --to round_decision`。 |
-| round_decision | progressive 先查 full 复用。执行本轮相邻计划。首次达阈值、到上限或终审补评完成后执行终审聚合计划，再 `advance --to final_audit`。空计划跳过。 |
+| round_decision | progressive 先查 full 复用。执行本轮相邻计划。首次达阈值、到上限或终审补评完成后执行终审聚合计划，再 `advance --to final_audit`。空计划跳过。登记 `fail` 后先 `advance --to adjudication`，补记并裁决失败候选，再关轮重测。 |
 | final_audit | 盲扫落盘后同会话定向复核并独立 full。`record-audit` 后按输出显式 `advance --to adjudication` 或 `advance --to report`。部分结果无法补齐时登记 failed。 |
 | report | 只在此阶段 `finalize`。证据不足时报告 incomplete。 |
 

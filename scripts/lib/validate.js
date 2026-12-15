@@ -900,7 +900,9 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
       validateRoundCandidates(project, round, data, errors, state.current_round);
       const atDecision = round.round === state.current_round && state.current_phase === "round_decision";
       if (baselinePolicy?.tieringMode === "progressive" && (!atDecision || round.regression_gate)) {
-        const requireCurrentHead = atDecision && !(archivedAudit && round.regression_gate.tested_commit === startedHead);
+        // A failed run remains evidence for adjudication when HEAD advances.
+        const requireCurrentHead = atDecision && round.regression_gate.status === "pass" &&
+          !(archivedAudit && round.regression_gate.tested_commit === startedHead);
         testPolicy.validateRoundRegression(project, round, errors, { requireCurrentHead, baseline, failedAuditHead });
         if (!atDecision && round.regression_gate?.status !== "pass") errors.push(`round ${round.round}: 历史轮次缺少通过的 full regression gate`);
       }
@@ -1032,7 +1034,7 @@ function guardCommit(project, findingId, testPaths, data, state, manual = false)
       stagedTree,
       { finding }
     );
-    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors, finding);
+    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors, { pendingFix: finding });
     errors.push(...greenEvidence.errors.map((error) => `${findingId}: ${error}`));
   }
   const normalizedTests = (testPaths || []).map((file) => file.replace(/\\/g, "/"));

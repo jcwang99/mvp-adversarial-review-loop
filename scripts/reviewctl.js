@@ -1333,7 +1333,7 @@ function commandRecordImplementation(flags) {
       testPolicy.gitTree(project, commit),
       { finding }
     );
-    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors, finding);
+    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors, { pendingFix: finding });
     if (greenEvidence.errors.length) fail(greenEvidence.errors.join("; "));
   }
   finding.implementation_status = status;
@@ -1466,6 +1466,9 @@ function commandRecordVerification(flags) {
     if (attempt > 1 && testPolicy.sha256File(archive(attempt - 1)) === testPolicy.sha256File(reportPath)) {
       fail(`${id}: 报告与上次验证相同，请记录本次实跑日志或新的阻塞情况`);
     }
+    const errors = [];
+    testPolicy.validateFindingLogs(project, state, data, testPolicy.parseBaselinePolicy(project).policy, errors, { pendingAttempt: finding });
+    if (errors.length) fail(errors.join("; "));
     archiveEvidence(project, reportPath, archive(attempt));
     finding.verification_attempts = attempt;
     finding.verified_at = null;
@@ -1759,15 +1762,14 @@ function commandAdvance(flags) {
         fail("必须先通过当前 HEAD 的轮末 full regression gate");
       }
     }
+    const batchStatus = round?.adjacent_batch?.status;
+    const allowInconclusive = target === "final_audit" || (target === "report" && state.final_audit.reentry_pending);
     const pendingAdjacent = data.findings.some((finding) =>
       finding.adjacent_round === state.current_round &&
       finding.verification === "pass" && (finding.adjacent_tests || []).length > 0 &&
-      finding.adjacent_status !== "pass" &&
-      !(target === "final_audit" && round?.adjacent_batch?.status === "inconclusive")
+      finding.adjacent_status !== "pass"
     );
-    const unresolvedBatch = round?.adjacent_batch?.status === "fail" ||
-      (round?.adjacent_batch?.status === "inconclusive" && target !== "final_audit");
-    if (pendingAdjacent || unresolvedBatch) {
+    if (batchStatus === "fail" || (batchStatus === "inconclusive" ? !allowInconclusive : pendingAdjacent)) {
       fail("本轮相邻测试批测未通过；必须先处理失败/阻塞项，不能开始下一轮或终审");
     }
     const roundErrors = [];
