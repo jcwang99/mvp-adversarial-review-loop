@@ -338,7 +338,7 @@ reviewctl optimistic-promote --id ID
 
 - 第一阶段保存后，提供所有 accepted finding、未结的范围内 needs-evidence P0/P1、原始证据路径、修复测试路径和提交。
 - 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。
-- 若本次终审已登记 `complete` 且 `new_issues=0`，随后用户执行 `git commit --amend` 使终审提交脱离当前 HEAD 历史，保留原登记和证据，执行 `advance --to report` 后只能 `finalize --status incomplete`，即使 tree 未变也不能收敛。
+- 若本次终审已登记 `complete`，随后用户执行 `git commit --amend` 使终审提交脱离当前 HEAD 历史，保留原登记、证据和未裁决的 inbox 候选，在最终报告列明未裁决项。执行 `advance --to report` 后只能 `finalize --status incomplete`，即使 tree 未变也不能收敛。
 - 上述收尾场景和本次已登记 `failed` 的场景允许轮末 full、轮末相邻批测和终审前聚合批测引用脱离当前 HEAD 历史的 `started_head`。原提交必须存在且 tree 与各项记录一致。修复提交及其他历史证据仍须在当前 HEAD 历史中。
 - 要求逐项复核修复有效性、回归、测试覆盖、遗留风险。
 - 在 `targeted-review.md` 的 `## Reviewctl Audit Evidence` 小节内写一个 JSON 代码块，顶层 `full_suite` 沿用轮末格式，包含 `tested_commit`。日志固定为本 attempt 的 `output-full-suite.log`。full 失败且发现新问题时记录 `fail`、实际非零退出码并转裁决；收敛要求最近一次终审 full 通过。

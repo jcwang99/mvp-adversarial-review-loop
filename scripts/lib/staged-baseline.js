@@ -22,7 +22,7 @@ function gitFileMatchesHead(project, file) {
 }
 
 function stagedChange(project, head, file) {
-  const args = ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames"];
+  const args = ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none"];
   return {
     raw: git(project, [...args, "--raw", "-z", head, "--", file]),
     patch: git(project, [...args, "--no-color", "--unified=0", "--inter-hunk-context=0",
@@ -34,7 +34,7 @@ function stagedChange(project, head, file) {
 function captureStagedBaseline(project, state) {
   const head = git(project, ["rev-parse", "--verify", "HEAD"]).trim();
   const files = Object.create(null);
-  const paths = git(project, ["diff", "--cached", "--no-renames", "--name-only", "-z", head])
+  const paths = git(project, ["diff", "--cached", "--no-renames", "--name-only", "--ignore-submodules=none", "-z", head])
     .split("\0").filter(Boolean);
   for (const file of paths) files[file] = stagedChange(project, head, file);
   state.repair_baseline_index = { head, files };

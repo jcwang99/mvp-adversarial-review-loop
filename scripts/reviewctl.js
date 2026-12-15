@@ -1134,7 +1134,7 @@ function commandOptimisticRecord(flags) {
         lines[6] !== "CANDIDATE_COMMON_DIR=" + JSON.stringify(checkout.common)) {
       fail(`日志未绑定本次候选 HEAD 和 worktree，请重新预检：${log}`);
     }
-    if (lines[1] !== treeMarker || !testPolicy.hasRunMarkers(file, command, 0, `${prefix}COMMAND`)) {
+    if (lines[1] !== treeMarker || !testPolicy.hasRunMarkers(file, command, 0, `${prefix}COMMAND`, { candidate: true })) {
       fail(`候选日志必须记录 ${treeMarker}、匹配的 ${prefix}COMMAND 和唯一的 EXIT_CODE=0：${log}`);
     }
   }
@@ -1924,6 +1924,9 @@ function commandAdvance(flags) {
     const audit = lastAudit(state);
     if (!audit || audit.status !== "complete") fail("先运行 reviewctl record-audit");
     if (audit.new_issues <= 0) fail("终审没有新问题，不应回到 adjudication");
+    if (!gitCommitIsAncestor(project, audit.full_evidence.tested_commit)) {
+      fail("终审提交已脱离 HEAD 历史，保留未裁决候选，执行 advance --to report 后以 incomplete 收尾");
+    }
     reopenCurrentRound(state);
     state.final_audit.reentry_pending = true;
     state.final_audit.reentry_after_round = state.current_round;
@@ -1937,11 +1940,10 @@ function commandAdvance(flags) {
     } else if (audit.status !== "complete") {
       fail("最终审计未完成");
     } else {
-      if (audit.new_issues > 0) {
-        fail("终审仍有新问题，必须先回到 adjudication 处理后再 report");
-      }
+      const reachable = gitCommitIsAncestor(project, audit.full_evidence.tested_commit);
+      if (reachable && audit.new_issues > 0) fail("终审仍有新问题，必须先回到 adjudication 处理后再 report");
       state.final_audit.reentry_pending = false;
-      event(state, "report", gitCommitIsAncestor(project, audit.full_evidence.tested_commit)
+      event(state, "report", reachable
         ? "运行 reviewctl finalize --status ..."
         : "终审提交不在当前 HEAD 历史中，运行 reviewctl finalize --status incomplete");
     }
@@ -2095,7 +2097,7 @@ function commandFinalize(flags) {
   if (auditedCommit && !gitCommitIsAncestor(project, auditedCommit)) {
     reasons.push(`终审提交 ${auditedCommit} 不在当前 HEAD 历史中`);
   } else if (auditedCommit && gitNameOnlyPaths(project,
-      ["diff", "--name-only", "-z", auditedCommit, "HEAD", "--", ".", ":(exclude).review-evidence"]).length) {
+      ["diff", "--name-only", "--ignore-submodules=none", "-z", auditedCommit, "HEAD", "--", ".", ":(exclude).review-evidence"]).length) {
     reasons.push("最终审计后项目提交内容发生变化");
   }
   if (status !== "incomplete" && validation.errors.length) {

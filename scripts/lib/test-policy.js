@@ -433,23 +433,24 @@ function* findingLogs(project, data) {
   }
 }
 
-function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND") {
-  return matchesLogMarkers(fs.readFileSync(logPath, "utf8"), commandKey, command, `EXIT_CODE=${exitStatus}`);
+function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND", { candidate = false } = {}) {
+  return matchesLogMarkers(fs.readFileSync(logPath, "utf8"), commandKey, command, `EXIT_CODE=${exitStatus}`, candidate);
 }
 
-function matchesLogMarkers(log, commandKey, command, exitLine) {
+function matchesLogMarkers(log, commandKey, command, exitLine, candidate = false) {
   const lines = log.split(/\r?\n/);
   const expected = `${commandKey}=${command}`;
   const marker = lines.findIndex((line) => /^REVIEWCTL_(?:BEGIN|END)=/.test(line));
   if (marker !== -1) {
     // Only the runner's header and footer count. Candidate metadata occupies lines 2 and 3.
     const id = /^REVIEWCTL_BEGIN=([0-9a-f]{32})$/.exec(lines[marker])?.[1];
-    const candidate = marker === 3 && /^(?:QUALITY_)?TREE_HASH=/.test(lines[1]) && lines[2].startsWith("CANDIDATE_REF=");
-    if (!id || lines[0] !== expected || (marker !== 1 && !candidate)) return false;
+    if (!id || lines[0] !== expected || marker !== (candidate ? 3 : 1)) return false;
+    if (candidate && (!/^(?:QUALITY_)?TREE_HASH=/.test(lines[1]) || !lines[2].startsWith("CANDIDATE_REF="))) return false;
     if (exitLine === null) return true;
     return lines.at(-3) === exitLine && lines.at(-2) === `REVIEWCTL_END=${id}` && lines.at(-1) === "";
   }
 
+  if (candidate) return false;
   // Unmarked historical and manual logs require unique, exact markers.
   const commandMarker = commandKey === "QUALITY_COMMAND" ? /^\s*QUALITY_COMMAND\s*=/ : /^\s*COMMAND\s*=/;
   const commands = lines.filter((line) => commandMarker.test(line));
@@ -699,7 +700,14 @@ function validateBatchFiles(project, state, policy, paths, batch, label, errors)
   }
 }
 
-function validateAdjacentBatch(project, round, state, data, errors, policy = parseBaselinePolicy(project).policy, git = commitChecks(project), failedAuditHead = null) {
+// A standalone batch check needs the same history check as project validation.
+function batchChecks(project, state, errors, git = commitChecks(project), failedAuditHead = null) {
+  validateAdjacentHistory(project, state, errors);
+  return { git, failedAuditHead };
+}
+
+function validateAdjacentBatch(project, round, state, data, errors, policy = parseBaselinePolicy(project).policy,
+    { git, failedAuditHead } = batchChecks(project, state, errors)) {
   const batch = round?.adjacent_batch;
   const expectedPaths = roundAdjacentPaths(state, round.round);
   if (!expectedPaths.length) return;
@@ -820,7 +828,8 @@ function adjacentTestPaths(state, project) {
   return state.adjacent_registry.filter((entry) => !promoted.has(entry.test_path)).map((entry) => entry.test_path).sort();
 }
 
-function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1, policy = parseBaselinePolicy(project).policy, git = commitChecks(project), failedAuditHead = null) {
+function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1,
+    policy = parseBaselinePolicy(project).policy, { git, failedAuditHead } = batchChecks(project, state, errors)) {
   const batches = state.final_audit?.preflight_batches;
   const batch = (Array.isArray(batches) ? batches : []).find((item) => item?.attempt === attempt);
   // If audit findings exhausted the remaining budget, the preflight is historical.
@@ -1093,6 +1102,7 @@ module.exports = {
   validateBatchResult,
   validateAdjacentLog,
   validateAdjacentHistory,
+  batchChecks,
   adjacentReportPath,
   isAdjacentReportName,
   validateAdjacentPromotions,

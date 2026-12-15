@@ -107,7 +107,7 @@ test("quality logs use the exact declared compound command and its status", t =>
   assert.match(fs.readFileSync(log, "utf8"), /first\r?\nsecond part/);
 });
 
-test("candidate quality evidence refers to the assigned worktree's tree", t => {
+for (const quality of [false, true]) test(`candidate ${quality ? "quality" : "test"} logs cannot count as formal evidence`, t => {
   const { dir, log, run } = fixture(t);
   function git(...args) {
     const result = spawnSync("git", args, { cwd: dir, encoding: "utf8" });
@@ -118,10 +118,14 @@ test("candidate quality evidence refers to the assigned worktree's tree", t => {
   git("-c", "user.name=fixture", "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-qm", "initial");
   const tree = git("rev-parse", "HEAD^{tree}");
   const command = 'node --version';
-  assert.equal(run(command, "--quality", "--candidate").status, 0);
-  assert.ok(hasRunMarkers(log, command, 0, "QUALITY_COMMAND"));
+  const prefix = quality ? "QUALITY_" : "";
+  const result = quality ? run(command, "--quality", "--candidate") : run(command, "--candidate");
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(hasRunMarkers(log, command, 0, prefix + "COMMAND", { candidate: true }));
+  assert.ok(!hasRunMarkers(log, command, 0, prefix + "COMMAND"));
+  assert.ok(!hasExactCommand(fs.readFileSync(log, "utf8"), command));
   assert.deepEqual(fs.readFileSync(log, "utf8").split("\n").slice(0, 3), [
-    "QUALITY_COMMAND=" + command, "QUALITY_TREE_HASH=" + tree, "CANDIDATE_REF=" + git("symbolic-ref", "HEAD"),
+    prefix + "COMMAND=" + command, prefix + "TREE_HASH=" + tree, "CANDIDATE_REF=" + git("symbolic-ref", "HEAD"),
   ]);
 });
 

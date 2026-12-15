@@ -820,7 +820,7 @@ function validateAudits(project, state, errors, data, baseline) {
         const findings = data.findings.filter((finding) => finding.source === "final-audit" && finding.audit_attempt === attempt.attempt);
         const recordedIds = new Set(findings.flatMap((finding) => finding.original_ids));
         const missing = evidence.candidate_ids.filter((id) => !recordedIds.has(id));
-        const settled = forReport || state.current_round > attempt.round || state.final_audit_attempt > attempt.attempt;
+        const settled = (forReport && attempt !== baseline?.archivedAudit) || state.current_round > attempt.round || state.final_audit_attempt > attempt.attempt;
         if (findings.some(item => item.original_ids.length !== 1) || findings.length + missing.length !== attempt.new_issues || (settled && missing.length)) {
           errors.push(`audit attempt ${attempt.attempt}: 已登记 ${findings.length} 个 finding，new_issues=${attempt.new_issues}，未裁决 inbox 候选：${missing.join(", ") || "无"}`);
         }
@@ -858,7 +858,7 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
   const currentAudit = state.final_audit.attempts.find(attempt => attempt.attempt === state.final_audit_attempt);
   const closing = ["final_audit", "report"].includes(state.current_phase);
   const startedHead = state.final_audit.started_head;
-  const archivedAudit = closing && currentAudit?.status === "complete" && currentAudit.new_issues === 0 &&
+  const archivedAudit = closing && currentAudit?.status === "complete" &&
     currentAudit.full_evidence?.tested_commit === startedHead && !git.inHistory(startedHead) ? currentAudit : null;
   const failedAuditHead = closing && (currentAudit?.status === "failed" || archivedAudit) ? startedHead : null;
   const hasBaseline = exists(baselinePath);
@@ -873,7 +873,7 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
     return { errors, warnings, coverage: coverage(data) };
   }
   testPolicy.validateAdjacentPromotions(project, state, data, errors);
-  testPolicy.validateAdjacentHistory(project, state, errors);
+  const batches = testPolicy.batchChecks(project, state, errors, git, failedAuditHead);
   if (state.current_phase !== "baseline" || !hasBaseline) errors.push(...policyErrors);
   if (hasBaseline && /\[TODO\]/.test(fs.readFileSync(baselinePath, "utf8"))) {
     warnings.push("baseline.md 仍有 [TODO]");
@@ -887,12 +887,12 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
         if (!atDecision && round.regression_gate?.status !== "pass") errors.push(`round ${round.round}: 历史轮次缺少通过的 full regression gate`);
       }
       if (round.round !== state.current_round || !["verification", "round_decision"].includes(state.current_phase)) {
-        testPolicy.validateAdjacentBatch(project, round, state, data, errors, baselinePolicy, git, failedAuditHead);
+        testPolicy.validateAdjacentBatch(project, round, state, data, errors, baselinePolicy, batches);
       }
     }
   }
   if (["final_audit", "report"].includes(state.current_phase) && state.final_audit_attempt > 0) {
-    testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy, git, failedAuditHead);
+    testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy, batches);
   }
   validateAudits(project, state, errors, data, { ...baseline, archivedAudit });
 
@@ -977,7 +977,7 @@ function guardCommit(project, findingId, testPaths, data, state, manual = false)
   const errors = [];
   let staged = [];
   try {
-    staged = gitNameOnlyPaths(project, ["diff", "--cached", "--no-renames", "--name-only", "-z"]);
+    staged = gitNameOnlyPaths(project, ["diff", "--cached", "--no-renames", "--name-only", "--ignore-submodules=none", "-z"]);
   } catch (error) {
     return [`无法读取 git 暂存区：${error.message}`];
   }

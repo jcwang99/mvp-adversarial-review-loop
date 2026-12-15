@@ -2474,6 +2474,63 @@ test("help lists the full advanced parameter set", () => {
   assert.match(output, /--audit-attempt/);
 });
 
+function prepareSubmoduleUpdate(project) {
+  const dependency = makeProject();
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  write(dependency, "README.md", "updated\n");
+  testPolicyFixtures.git(dependency, ["commit", "-qam", "update dependency"]);
+  git("-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor");
+  const updated = git("-C", "vendor", "rev-parse", "HEAD");
+  git("-C", "vendor", "checkout", "-q", "HEAD^");
+  git("add", "vendor");
+  git("commit", "-qm", "pin dependency");
+  return () => {
+    git("-C", "vendor", "checkout", "-q", updated);
+    git("add", "vendor");
+    return updated;
+  };
+}
+
+test("diff.ignoreSubmodules=all cannot hide a user-staged submodule from guard-commit", () => {
+  const project = makeProject();
+  const stageUpdate = prepareSubmoduleUpdate(project);
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  init(project);
+  const id = "R1-F001-FUNC";
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_fix" });
+  git("config", "diff.ignoreSubmodules", "all");
+  const updated = stageUpdate();
+  run(project, ["advance", "--to", "repair"]);
+  write(project, `${evidence}/implementation-result.md`, "# Implementation\n## RED\nreproduced\n## GREEN\npassed\n");
+  write(project, "src/fix.js", "module.exports = 2;\n");
+  write(project, "tests/fix.test.js", "// R1-F001-FUNC\n");
+  git("add", "src/fix.js", "tests/fix.test.js");
+  const guard = ["guard-commit", "--finding", id, "--test", "tests/fix.test.js"];
+  testPolicyFixtures.writeGreenEvidence(project, evidence, git("write-tree"));
+  assert.match(String(run(project, guard, { expectFail: true }).stderr), /vendor/);
+  assert.equal(git("rev-parse", ":vendor"), updated);
+  git("restore", "--staged", "vendor");
+  testPolicyFixtures.writeGreenEvidence(project, evidence, git("write-tree"));
+  run(project, guard);
+  assert.equal(git("-C", "vendor", "rev-parse", "HEAD"), updated);
+});
+
+test("diff.ignoreSubmodules=all cannot hide a submodule update after final audit", () => {
+  const project = makeProject();
+  const stageUpdate = prepareSubmoduleUpdate(project);
+  setupTwoCleanRounds(project);
+  const audit = ".review-evidence/round-2/final-audit/attempt-1";
+  write(project, audit + "/blind-scan.md", "review_status: complete\nChecked the contract.\n");
+  testPolicyFixtures.writeAuditEvidence(project, audit);
+  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "0", "--auditor", "audit"]);
+  run(project, ["advance", "--to", "report"]);
+  stageUpdate();
+  testPolicyFixtures.git(project, ["commit", "-qm", "update dependency"]);
+  testPolicyFixtures.git(project, ["config", "diff.ignoreSubmodules", "all"]);
+  const result = run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"], { expectFail: true });
+  assert.match(String(result.stderr), /最终审计后项目提交内容发生变化/);
+});
+
 test("guard-commit rejects user changes that were already staged", () => {
   const project = makeProject();
   init(project, 2);
@@ -2766,6 +2823,24 @@ for (const [mode, status] of [
   const squashed = git("commit-tree", "HEAD^{tree}", "-p", fix + "^", "-m", "squash repair and checkpoint");
   git("checkout", "-q", "--detach", squashed);
   assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /commit 不在当前 HEAD 历史中/);
+});
+
+test("an amended audit with new issues can only close incomplete and preserves its inbox", () => {
+  const project = makeProject();
+  setupTwoCleanRounds(project);
+  const dir = ".review-evidence/round-2/final-audit/attempt-1";
+  write(project, dir + "/blind-scan.md", "review_status: complete\nFound a potential regression.\n");
+  testPolicyFixtures.writeAuditEvidence(project, dir, "pass", 1);
+  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "1", "--auditor", "audit"]);
+  run(project, ["advance", "--to", "report"], { expectFail: true });
+  testPolicyFixtures.git(project, ["commit", "--amend", "-qm", "edit title"]);
+  assert.match(String(run(project, ["advance", "--to", "adjudication"], { expectFail: true }).stderr), /advance --to report/);
+  run(project, ["advance", "--to", "report"]);
+  run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"], { expectFail: true });
+  run(project, ["finalize", "--status", "incomplete"]);
+  run(project, ["validate"]);
+  assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), /只记录了 0 个 finding/);
+  assert.ok(fs.existsSync(path.join(project, dir, "inbox/FA-001/counterexample.md")));
 });
 
 test("re-entered final audit requires its own recorded result", () => {
