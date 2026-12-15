@@ -57,7 +57,7 @@ const {
   convergenceReasons,
 } = require("./lib/state");
 const { writeViews } = require("./lib/render");
-const { hasAuthorization, authorizationReceipt } = require("./lib/authorization");
+const { hasAuthorization, authorizationReceipt, isFindingAction } = require("./lib/authorization");
 const { gitFileMatchesHead, captureStagedBaseline, clearStagedBaseline } = require("./lib/staged-baseline");
 const {
   validateProject,
@@ -65,7 +65,6 @@ const {
   validateRounds,
   auditEvidence,
   validateReplayEvidence,
-  reportDecisions,
   hasRepairChange,
   guardCommit,
   isAdjacentTestFile,
@@ -417,7 +416,7 @@ function commandRecordAdjacentBatch(flags, final = false) {
 
   const batches = state.final_audit.preflight_batches;
   const previous = final ? batches.find(item => item.attempt === attempt) : round.adjacent_batch;
-  if (previous) archiveAdjacentBatch(project, testPolicy.adjacentReportPath(project, previous.round ?? round.round, attempt), previous, batch);
+  if (previous) archiveAdjacentBatch(project, testPolicy.adjacentReportPath(project, previous.round ?? round.round, attempt), previous);
   if (final) {
     if (previous) batches[batches.indexOf(previous)] = batch;
     else batches.push(batch);
@@ -440,10 +439,10 @@ function commandRecordAdjacentBatch(flags, final = false) {
   console.log(`recorded ${final ? "final adjacent batch for attempt " + attempt : "adjacent batch for round " + round.round}: ${status}`);
 }
 
-function archiveAdjacentBatch(project, report, previous, next) {
+function archiveAdjacentBatch(project, report, previous) {
   const dir = path.dirname(report);
   const priorLog = path.resolve(project, previous.log);
-  if (testPolicy.sameRunLog(project, priorLog, next.log) || testPolicy.sha256File(priorLog) !== previous.log_sha256) {
+  if (testPolicy.sha256File(priorLog) !== previous.log_sha256) {
     fail("重跑必须保留上次原始日志，并使用新的 --log 路径");
   }
   const sequence = 1 + fs.readdirSync(dir).filter((name) => /^adjacent-batch-attempt-\d+\.md$/.test(name)).length;
@@ -623,11 +622,6 @@ function needsDeferredReview(finding, round) {
     (finding.decision === "deferred" || finding.deferred_review_round === round);
 }
 
-function hasCounterEvidence(evidenceDir) {
-  const statuses = reportDecisions(readText(path.join(evidenceDir, "replay-review.md")), "status");
-  return statuses.length === 1 && statuses[0] === "not-reproduced";
-}
-
 function commandRecordDeferredReview(flags) {
   const project = projectRoot(flags);
   const { config, state, data } = loadAll(project);
@@ -697,10 +691,6 @@ function commandRecordFinding(flags) {
   const auditAttempt = auditAttemptFlag === null ? null : intFlag(auditAttemptFlag, "audit-attempt");
   if (source === "final-audit" && auditAttempt === null) {
     fail("final-audit finding 必须提供 --audit-attempt");
-  }
-  if (source === "final-audit") {
-    const audit = state.final_audit.attempts.find((item) => item.attempt === auditAttempt);
-    if (!audit) fail(`不存在 final-audit attempt ${auditAttempt}`);
   }
   const reproduced = boolFlag(flags.reproduced, "reproduced");
   const reproductionStatus = stringFlag(flags, "reproduction-status", { required: true });
@@ -807,6 +797,13 @@ function commandRecordFinding(flags) {
       ? [flags["original-id"]]
       : [];
   if (originalIds.length === 0) fail("缺少 --original-id");
+  if (source === "final-audit") {
+    const audit = state.final_audit.attempts.find(item => item.attempt === auditAttempt);
+    if (!audit) fail(`不存在 final-audit attempt ${auditAttempt}`);
+    if (originalIds.length !== 1 || !audit.full_evidence?.candidate_ids.includes(String(originalIds[0]).toUpperCase())) {
+      fail(`终审 finding 必须对应 attempt ${auditAttempt} 中的一个 FA 候选，收到 ${originalIds.join(", ")}`);
+    }
+  }
   const seenOriginalIds = new Set();
   for (const original of originalIds) {
     const normalized = String(original).toUpperCase();
@@ -837,10 +834,7 @@ function commandRecordFinding(flags) {
 
   if (requiresReplay) {
     const errors = [];
-    validateReplayEvidence(project, evidenceDir, id, errors);
-    if (existingFinding && decision === "rejected" && !errors.length && !hasCounterEvidence(evidenceDir)) {
-      fail(`${id}: reject 需要 replay-review.md 记录新的反证及唯一 Status: not-reproduced`);
-    }
+    validateReplayEvidence(project, evidenceDir, id, errors, reproductionStatus);
     if (errors.length) fail(errors.join("; "));
   }
   let finding = existingFinding;
@@ -936,8 +930,46 @@ function gitOutput(project, args) {
   return execFileSync("git", args, { cwd: project, encoding: "utf8" }).trim();
 }
 
-function gitStatusClean(project) {
-  return gitOutput(project, ["status", "--porcelain"]) === "";
+function gitStatusClean(project, { log, archives } = {}) {
+  const args = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+  if (archives) args.push("--ignored=traditional");
+  const status = execFileSync("git", args, { cwd: project, encoding: "utf8" });
+  return status.split("\0").every(line => {
+    if (!line) return true;
+    const file = path.resolve(project, line.slice(3));
+    if (!archives) {
+      // A runner may create its own log. Never exempt staged or tracked changes.
+      return line.startsWith("?? ") && (file === log || line.slice(3).startsWith(EVIDENCE + "/"));
+    }
+    // Git removes ignored files even without --force. Only disposable copies
+    // of this attempt's archived logs may disappear with the worktree.
+    const archive = archives.get(file);
+    return line.startsWith("!! ") && archive && fs.lstatSync(file).isFile() &&
+      fs.lstatSync(archive, { throwIfNoEntry: false })?.isFile() &&
+      testPolicy.sha256File(file) === testPolicy.sha256File(archive);
+  });
+}
+
+function candidateCheckout(dir) {
+  const [root, common, head, ref] = gitOutput(dir, [
+    "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "HEAD", "--symbolic-full-name", "HEAD",
+  ]).split(/\r?\n/);
+  const worktree = fs.realpathSync.native(dir);
+  if (fs.realpathSync.native(root) !== worktree || !ref?.startsWith("refs/heads/")) {
+    fail("候选 worktree 必须是已检出分支的 Git 工作树根目录");
+  }
+  return { worktree, common: fs.realpathSync.native(common), head, ref };
+}
+
+function checkOptimisticCheckout(project, entry, expectedHead = entry.candidate_commit) {
+  const checkout = candidateCheckout(entry.worktree);
+  const common = gitOutput(project, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (checkout.common !== fs.realpathSync.native(common) || checkout.ref !== "refs/heads/" + entry.branch ||
+      fs.lstatSync(entry.worktree).isSymbolicLink()) {
+    fail("候选 worktree 不属于本仓库或已切换候选分支，保留现场");
+  }
+  if (expectedHead && checkout.head !== expectedHead) fail("候选 worktree 当前 HEAD 与候选提交不符");
+  return checkout;
 }
 
 function optimisticEntry(state, id) {
@@ -1036,8 +1068,8 @@ function commandOptimisticRecord(flags) {
   const entry = optimisticEntry(state, id);
   if (!entry || entry.status !== "started") fail(`${id} 没有 started 的乐观修复记录`);
   const candidate = stringFlag(flags, "candidate-commit", { required: true });
-  if (!/^[0-9a-f]{40}$/i.test(candidate) || !commitExists(entry.worktree, candidate)) fail("candidate-commit 必须是 worktree 中存在的完整 commit SHA");
-  if (gitOutput(entry.worktree, ["rev-parse", "HEAD"]) !== candidate) fail("candidate-commit 必须是候选 worktree 当前 HEAD");
+  const checkout = checkOptimisticCheckout(project, entry, candidate);
+  if (!gitStatusClean(entry.worktree)) fail("候选 worktree 有未提交改动，不能登记预检");
   if (!gitCommitIsAncestor(project, entry.base_commit, candidate)) fail("candidate commit 必须基于 base_commit");
   const changed = gitNameOnlyPaths(project, ["diff", "--no-renames", "--name-only", "--ignore-submodules=none", "-z", entry.base_commit, candidate]);
   if (!changed.length || changed.some((file) => isReviewArtifact(file, policy.layout))) fail("候选补丁包含禁止文件或没有改动");
@@ -1060,6 +1092,10 @@ function commandOptimisticRecord(flags) {
     const treeMarker = `${prefix}TREE_HASH=${candidateTree}`;
     const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
     if (lines[2] !== `CANDIDATE_REF=refs/heads/${entry.branch}`) fail(`日志不属于本次候选分支：${log}`);
+    if (lines[4] !== "CANDIDATE_HEAD=" + candidate || lines[5] !== "CANDIDATE_WORKTREE=" + JSON.stringify(checkout.worktree) ||
+        lines[6] !== "CANDIDATE_COMMON_DIR=" + JSON.stringify(checkout.common)) {
+      fail(`日志未绑定本次候选 HEAD 和 worktree，请重新预检：${log}`);
+    }
     if (lines[1] !== treeMarker || !testPolicy.hasRunMarkers(file, command, 0, `${prefix}COMMAND`)) {
       fail(`候选日志必须记录 ${treeMarker}、匹配的 ${prefix}COMMAND 和唯一的 EXIT_CODE=0：${log}`);
     }
@@ -1083,6 +1119,7 @@ function commandOptimisticRecord(flags) {
   entry.test_status = testStatus;
   entry.quality_status = qualityStatus;
   [entry.test_log, entry.quality_log] = copiedLogs;
+  entry.log_sources = logs.map(([, log]) => path.resolve(entry.worktree, log));
   entry.status = "candidate_green";
   entry.updated_at = now();
   persist(project, config, state, data);
@@ -1096,6 +1133,8 @@ function commandOptimisticPromote(flags) {
   const entry = optimisticEntry(state, id);
   if (!entry || entry.status !== "candidate_green") fail(`${id} 没有可提升的 candidate_green 候选`);
   if (state.current_phase !== "repair" || state.active_finding !== id) fail("只能在该 finding 进入 repair 且为 active_finding 时提升");
+  checkOptimisticCheckout(project, entry);
+  if (!gitStatusClean(entry.worktree)) fail("候选 worktree 有未提交改动，保留候选，清理后重试");
 
   const policy = optimisticPolicy(project);
   eligibleOptimisticFinding(data, id, policy);
@@ -1148,8 +1187,14 @@ function commandOptimisticDiscard(flags) {
   const id = String(stringFlag(flags, "id", { required: true })).toUpperCase();
   const entry = optimisticEntry(state, id);
   if (!entry) fail(`${id} 没有乐观修复记录`);
+  if (entry.status === "discarded") return console.log(`already discarded optimistic repair for ${id}`);
   if (entry.worktree && fs.existsSync(entry.worktree)) {
-    if (!gitStatusClean(entry.worktree)) fail("候选 worktree 有未提交改动，不能自动删除");
+    checkOptimisticCheckout(project, entry);
+    const archives = new Map();
+    for (const [i, archive] of [entry.test_log, entry.quality_log].entries()) {
+      if (archive && entry.log_sources?.[i]) archives.set(entry.log_sources[i], path.resolve(project, archive));
+    }
+    if (!gitStatusClean(entry.worktree, { archives })) fail("候选 worktree 有未提交改动、未跟踪或 ignored 文件，不能自动删除");
     execFileSync("git", ["worktree", "remove", entry.worktree], { cwd: project, stdio: "inherit" });
   }
   entry.status = "discarded";
@@ -1474,7 +1519,10 @@ function commandRecordAudit(flags) {
   if (state.final_audit.attempts.some((item) => item.auditor === auditor)) fail("每次终审须使用新审计代理");
   if (status === "complete") {
     const errors = [];
-    entry.full_evidence = auditEvidence(project, entry, errors, gitHead(project), state);
+    if (gitHead(project) !== state.final_audit.started_head) {
+      fail("终审开始后 HEAD 已变化，不能把两次提交的结果合并。无法完成原审计时登记 failed 并报告 INCOMPLETE");
+    }
+    entry.full_evidence = auditEvidence(project, entry, errors, state.final_audit.started_head, state);
     if (errors.length) fail(errors.join("; "));
   }
   if (entry.full_evidence?.status !== "pass") state.last_full_run = null;
@@ -1601,7 +1649,7 @@ function roundDecisionHint(project, config, state, data) {
   return hints.join("，");
 }
 
-function validateDeferredReviews(project, state, data) {
+function validateDeferredReviews(state, data) {
   const errors = [];
   for (const finding of data.findings) {
     if (!needsDeferredReview(finding, state.current_round)) continue;
@@ -1613,8 +1661,6 @@ function validateDeferredReviews(project, state, data) {
       errors.push(`${finding.id}: deferred 复核结论非法`);
     } else if (DEFERRED_DECISIONS[finding.deferred_review_action] !== finding.decision) {
       errors.push(`${finding.id}: deferred 复核结论 ${finding.deferred_review_action} 与 decision=${finding.decision} 不一致`);
-    } else if (finding.decision === "rejected" && !hasCounterEvidence(path.resolve(project, finding.evidence_dir))) {
-      errors.push(`${finding.id}: reject 需要 replay-review.md 记录唯一 Status: not-reproduced`);
     }
     if (!finding.deferred_review_reason) {
       errors.push(`${finding.id}: deferred 复核缺少理由`);
@@ -1669,7 +1715,7 @@ function commandAdvance(flags) {
   }
 
   if (from === "adjudication") {
-    const deferredErrors = validateDeferredReviews(project, state, data);
+    const deferredErrors = validateDeferredReviews(state, data);
     if (deferredErrors.length) fail(deferredErrors.join("; "));
   }
 
@@ -1825,6 +1871,7 @@ function commandAdvance(flags) {
     const attempt = state.final_audit_attempt + 1;
     if (attempt > 3) fail("最终审计最多 3 次尝试");
     state.final_audit_attempt = attempt;
+    state.final_audit.started_head = gitHead(project);
     ensureDir(
       path.join(project, EVIDENCE, `round-${state.current_round}`, "final-audit", `attempt-${attempt}`)
     );
@@ -2070,8 +2117,9 @@ function commandRunLogged(flags, positionals) {
   if (!fs.statSync(project).isDirectory()) fail("工作目录不存在：" + project);
   const prefix = boolFlag(flags.quality, "quality") ? "QUALITY_" : "";
   const candidate = boolFlag(flags.candidate, "candidate");
-  const tree = candidate ? gitOutput(project, ["rev-parse", "HEAD^{tree}"]) : null;
-  const candidateRef = candidate ? gitOutput(project, ["symbolic-ref", "HEAD"]) : null;
+  const before = candidate ? candidateCheckout(project) : null;
+  if (candidate && !gitStatusClean(project)) fail("候选预检前有未提交改动，请先核对候选 HEAD");
+  const tree = candidate ? testPolicy.gitTree(project, before.head) : null;
   ensureDir(path.dirname(log));
   let fd;
   try {
@@ -2083,8 +2131,12 @@ function commandRunLogged(flags, positionals) {
   try {
     const runId = require("node:crypto").randomBytes(16).toString("hex");
     fs.writeSync(fd, prefix + "COMMAND=" + command + "\n");
-    if (candidate) fs.writeSync(fd, `${prefix}TREE_HASH=${tree}\nCANDIDATE_REF=${candidateRef}\n`);
+    if (candidate) fs.writeSync(fd, `${prefix}TREE_HASH=${tree}\nCANDIDATE_REF=${before.ref}\n`);
     fs.writeSync(fd, `REVIEWCTL_BEGIN=${runId}\n`);
+    if (candidate) {
+      fs.writeSync(fd, `CANDIDATE_HEAD=${before.head}\nCANDIDATE_WORKTREE=${JSON.stringify(before.worktree)}\n`);
+      fs.writeSync(fd, `CANDIDATE_COMMON_DIR=${JSON.stringify(before.common)}\n`);
+    }
     console.log("LOG=" + log);
     const spawnOptions = { cwd: project, stdio: ["inherit", fd, fd] };
     let result;
@@ -2099,6 +2151,19 @@ function commandRunLogged(flags, positionals) {
       const reason = result.error?.message || "signal " + result.signal;
       fs.writeSync(fd, "\nRUN_ERROR=" + reason + "\n");
       fail("运行中断，查看日志：" + log + " (" + reason + ")");
+    }
+    if (candidate) {
+      try {
+        const after = candidateCheckout(project);
+        if (after.head !== before.head || after.ref !== before.ref || after.worktree !== before.worktree ||
+            after.common !== before.common || !gitStatusClean(project, { log })) {
+          fail("候选预检期间 HEAD、分支或工作区发生变化，请核对后使用新日志重跑");
+        }
+      } catch (error) {
+        // Leave the run incomplete so even a zero exit cannot certify this tree.
+        fs.writeSync(fd, `\nRUN_ERROR=${error.message}\n`);
+        throw error;
+      }
     }
     fs.writeSync(fd, `\nEXIT_CODE=${result.status}\nREVIEWCTL_END=${runId}\n`);
     console.log("EXIT_CODE=" + result.status + " LOG=" + log);
@@ -2133,7 +2198,11 @@ function commandAuthorize(flags) {
   if (!["authorized", "declined"].includes(decision)) {
     fail("decision 必须是 authorized 或 declined");
   }
-  const scope = stringFlag(flags, "scope", { fallback: "" });
+  let scope = stringFlag(flags, "scope", { fallback: "" });
+  if (flags.scope !== undefined && isFindingAction(action)) {
+    scope = scope.trim().toUpperCase();
+    if (!FINDING_ID.test(scope)) fail("--scope 必须是有效的 finding ID，全局授权请省略 --scope");
+  }
   const at = now();
   state.authorizations.push({ action, decision, scope, at });
   state.blockers.push(`[${action}${scope ? `: ${scope}` : ""}] - user ${decision} on ${at}`);

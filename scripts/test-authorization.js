@@ -95,14 +95,20 @@ for (const action of ACTIONS) {
     append("declined", ""); assert.equal(hasAuthorization(state, action, ID), false);
     append("authorized"); assert.equal(hasAuthorization(state, action, ID), true);
     append("declined", ID, "unrelated"); assert.equal(hasAuthorization(state, action, ID), true);
+    const receipt = authorizationReceipt(state, action, ID);
+    append("declined", ID.toLowerCase());
+    assert.equal(hasAuthorization(state, action, ID), false);
+    assert.equal(authorizationReceipt(state, action, ID), null);
+    assert.equal(wasAuthorized(state, action, ID, { [action]: receipt }), true);
   });
   test(`${action}: actual CLI refuses a revoked grant, preserves earlier evidence, rechecks updates`, (t) => {
     const project = fixture(t);
     if (action === "main-agent-verification") prepareVerification(project);
     authorize(project, action, "authorized", "");
-    authorize(project, action, "declined");
+    authorize(project, action, "declined", ID.toLowerCase());
+    assert.equal(read(project, ".review-evidence/state.json").authorizations.at(-1).scope, ID);
     run(project, recordArgs(action), /授权/);
-    authorize(project, action, "authorized");
+    authorize(project, action, "authorized", ID.toLowerCase());
     run(project, recordArgs(action));
     run(project, ["validate"]);
     authorize(project, action, "declined", "");
@@ -124,6 +130,14 @@ for (const action of ACTIONS) {
     run(project, ["validate"]);
   });
 }
+test("finding scopes reject typos and leave other authorization scopes intact", (t) => {
+  const project = initializedProject(t);
+  for (const scope of ["R1-F01-SEC", " "]) {
+    run(project, ["authorize", "--action", ACTIONS[0], "--decision", "authorized", "--scope", scope], /scope/);
+  }
+  authorize(project, "parallel", "authorized", "Mixed case scope");
+  assert.deepEqual(read(project, ".review-evidence/state.json").authorizations.map(item => item.scope), ["Mixed case scope"]);
+});
 test("authorization receipts reject malformed, mismatched, altered and truncated logs", () => {
   const action = ACTIONS[0];
   const state = { authorizations: [{ action, decision: "authorized", scope: ID, at: "2026-01-01T00:00:00.000Z" }] };
@@ -171,6 +185,36 @@ test("append order survives a wall clock correction without reviving consent", (
   assert.equal(hasAuthorization(state, action, ID), false);
   assert.ok(wasAuthorized(state, action, ID, { [action]: receipt }));
   assert.equal(authorizationReceipt(state, action, ID), null);
+});
+
+test("replay status must agree with the first decision and later validation", (t) => {
+  const project = fixture(t);
+  const dir = `.review-evidence/round-1/${ID}`;
+  const replay = dir + "/replay-review.md";
+  const original = fs.readFileSync(path.join(project, replay), "utf8");
+  const status = "**Status**: reproduced";
+  const counter = "**Status**: not-reproduced";
+  const args = ["record-finding", "--id", ID, "--role", "SEC", "--original-id", "SEC-001", "--severity", "P2"];
+  const reject = [...args, "--decision", "rejected", "--reproduced", "false",
+    "--reproduction-status", "not-reproduced", "--change-origin", "pre-existing"];
+  write(project, dir + "/adjudication.md", "**Status**: rejected\n");
+  for (const body of [status, "**Status**: blocked", "", counter + "\n" + counter, "> " + counter, "~~~\n" + counter + "\n~~~"]) {
+    write(project, replay, original.replace(status, body));
+    run(project, reject, /唯一 Status: not-reproduced/);
+  }
+  assert.equal(read(project, ".review-evidence/findings.json").findings.length, 0);
+  write(project, replay, original.replace(status, counter + "\n> " + status));
+  for (const decision of ["accepted", "deferred", "needs-evidence"]) {
+    write(project, dir + "/adjudication.md", "**Status**: " + decision + "\n");
+    const extra = decision === "deferred" ? ["--deferred-reason", "capacity", "--disposition-plan", "next"] : [];
+    run(project, [...args, "--decision", decision, "--reproduced", "true", "--reproduction-status", "reproduced",
+      "--change-origin", decision === "needs-evidence" ? "undetermined" : "pre-existing", ...extra], /唯一 Status: reproduced/);
+  }
+  write(project, dir + "/adjudication.md", "**Status**: rejected\n");
+  run(project, reject);
+  run(project, ["validate"]);
+  write(project, replay, original);
+  run(project, ["validate"], /唯一 Status: not-reproduced/);
 });
 
 test("verification reads the report verdict independently of quoted logs and examples", () => {
@@ -236,12 +280,12 @@ test("audit reconciles its candidate inbox and an explicit adverse overall asses
   run(project, ["advance", "--to", "final_audit"]);
   const dir = ".review-evidence/round-2/final-audit/attempt-1";
   const record = ["record-audit", "--attempt", "1", "--status", "complete", "--auditor", "independent", "--new-issues", "0"];
-  write(project, `${dir}/blind-scan.md`, "Checked the contract.\n");
+  write(project, `${dir}/blind-scan.md`, "review_status: complete\nChecked the contract.\n");
   testPolicyFixtures.writeAuditEvidence(project, dir);
   const target = `${dir}/targeted-review.md`;
   const audit = testPolicy.parseJsonSection(fs.readFileSync(path.join(project, target), "utf8"), "Reviewctl Audit Evidence", "audit");
   assert.deepEqual(audit.errors, []);
-  const fullReport = `## Reviewctl Audit Evidence\n\n\`\`\`json\n${JSON.stringify(audit.value)}\n\`\`\`\n`;
+  const fullReport = `review_status: complete\n## Reviewctl Audit Evidence\n\n\`\`\`json\n${JSON.stringify(audit.value)}\n\`\`\`\n`;
   const assessment = (value) => `\n### Overall Status\n**Status**: ${value}\n`;
   for (const invalid of ["", assessment("pending"), assessment("pass") + assessment("pass"), assessment("pass") + "**Status**: fail\n", assessment("pass") + "fail\n", "~~~md\nOverall Status: pass\n~~~", "<!--\nOverall Status: pass\n-->"]) {
     write(project, target, fullReport + invalid);

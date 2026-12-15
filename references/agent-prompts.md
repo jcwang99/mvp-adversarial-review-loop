@@ -511,7 +511,7 @@ blockers: []
 uncovered_paths: []
 ~~~
 
-在 blind-scan.md 正文写明会话标识、扫描结果和缺口。完成范围且零发现时填写 `review_status: complete`、`findings: []`，缺口按实际记录为 partial 或 blocked。
+在 `blind-scan.md` 正文写会话标识、扫描结果、缺口和单独一行 `review_status: complete`。未完成时按实际填 `partial` 或 `blocked`。状态行放在代码块外。零发现时返回 `findings: []`。
 ~~~~
 
 ### 第二阶段提示模板（定向复核）
@@ -571,6 +571,7 @@ blockers: []
 # Final Audit: Targeted Review (Attempt [K])
 
 ## Review Summary
+review_status: [complete | partial | blocked]
 - **Round**: [N]
 - **Attempt**: [K]
 - **Review Date**: [ISO 8601]

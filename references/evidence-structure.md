@@ -467,7 +467,7 @@ screening-log.md 按轮次记录全部原始评审报告及其去重/筛查结�
 
 ## Final audit records
 
-每次最终审计记录放在 `round-[N]/final-audit/attempt-[K]/`，候选材料放在 `round-[N]/final-audit/attempt-[K]/inbox/`（临时 ID 使用 FA- 前缀，如 FA-001）。重跑时递增 attempt，保留旧目录，不覆盖历史扫描或复核结果。第二阶段报告须包含 `## Reviewctl Audit Evidence` 及一个 JSON 代码块，内容采用轮末 `{ "full_suite": ... }` 结构。`full_suite.log` 指向该 attempt 的 `output-full-suite.log`。CLI 在登记时绑定本次 HEAD、两份报告和日志摘要。`state.json` 的每次尝试记录 `auditor`（审计代理身份）和 `new_issues`；已记录的 attempt 不允许覆盖，失败时从 `final_audit` 进入 `report` 并报告 INCOMPLETE。`new_issues=N` 必须在 adjudication 中对应 N 个 `source=final-audit`、`audit_attempt=K` 的 finding 记录；否则不能离开 adjudication 或 finalize converged。
+每次最终审计记录放在 `round-[N]/final-audit/attempt-[K]/`，候选材料放在 `round-[N]/final-audit/attempt-[K]/inbox/`（临时 ID 使用 FA- 前缀，如 FA-001）。重跑时递增 attempt，保留旧目录，不覆盖历史扫描或复核结果。两份报告正文各用单独一行 `review_status: complete` 确认实际完成。未完成时填写 `partial` 或 `blocked`。第二阶段报告须包含 `## Reviewctl Audit Evidence` 及一个 JSON 代码块，内容采用轮末 `{ "full_suite": ... }` 结构。`full_suite.log` 指向该 attempt 的 `output-full-suite.log`。CLI 在登记时绑定本次 HEAD、两份报告和日志摘要。`state.json` 的每次尝试记录 `auditor`（审计代理身份）和 `new_issues`；已记录的 attempt 不允许覆盖，失败时从 `final_audit` 进入 `report` 并报告 INCOMPLETE。`new_issues=N` 必须在 adjudication 中对应 N 个 `source=final-audit`、`audit_attempt=K` 的 finding 记录；否则不能离开 adjudication 或 finalize converged。
 
 日志不得包含未脱敏的凭据、个人数据或秘密。若实际运行输出含敏感信息，先清理再保存；记录关键片段和退出状态，避免把整份日志贴入代理回复。
 

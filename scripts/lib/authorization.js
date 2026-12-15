@@ -1,5 +1,9 @@
 const { createHash } = require("node:crypto");
 
+function isFindingAction(action) {
+  return ["main-agent-reproduction", "main-agent-verification", "skip-mandatory-challenge"].includes(action);
+}
+
 function validAuthorization(entry) {
   return entry && typeof entry === "object" && !Array.isArray(entry) &&
     typeof entry.action === "string" && entry.action.length > 0 &&
@@ -11,9 +15,12 @@ function validAuthorization(entry) {
 // Append order is authoritative, including records with identical timestamps.
 function latestAuthorization(entries, action, scope) {
   if (!Array.isArray(entries) || !entries.every(validAuthorization)) return null;
+  // Compare legacy scopes without rewriting the log covered by existing receipts.
+  const normalize = isFindingAction(action) ? value => value?.trim().toUpperCase() : value => value;
+  const target = normalize(scope);
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
-    if (entry.action === action && (!entry.scope || entry.scope === scope)) return { entry, index };
+    if (entry.action === action && (!entry.scope || normalize(entry.scope) === target)) return { entry, index };
   }
   return null;
 }
@@ -56,4 +63,4 @@ function wasAuthorized(state, action, scope, receipts) {
   return latest?.entry.decision === "authorized" && latest.index === receipt.authorization_index;
 }
 
-module.exports = { validAuthorization, latestAuthorization, hasAuthorization, authorizationReceipt, wasAuthorized };
+module.exports = { isFindingAction, validAuthorization, latestAuthorization, hasAuthorization, authorizationReceipt, wasAuthorized };

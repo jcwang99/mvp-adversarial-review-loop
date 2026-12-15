@@ -113,12 +113,15 @@ function parseBaselinePolicy(project) {
   } else if (policy.baselineTestCounts.passed < 1 || policy.baselineTestCounts.failed !== 0 || policy.baselineTestCounts.passed + policy.baselineTestCounts.failed + policy.baselineTestCounts.skipped !== policy.expectedTestCount) {
     errors.push("baseline.md 的测试计数必须满足 passed>0、failed=0 且 passed + failed + skipped = total");
   }
+  // Ignore pytest's ::test_name[param] suffix only while checking template brackets.
+  const missingCommand = value => !value || /TODO|<[^>]+>/i.test(value) ||
+    /\[|\]/.test(value.replace(/::[^\s[\]]+\[[^\]]*\]/g, ""));
   for (const [label, value] of [
     ["Focused test command", policy.focusedCommand],
     ["Impacted test command", policy.impactedCommand],
     ["Full test command", policy.fullCommand],
   ]) {
-    if (!value || /\[|\]|TODO|<[^>]+>/i.test(value)) errors.push(`baseline.md 的 ${label} 未填写有效命令`);
+    if (missingCommand(value)) errors.push(`baseline.md 的 ${label} 未填写有效命令`);
   }
   if (policy.baselineLog) {
     const logPath = resolveEvidencePath(project, policy.baselineLog, errors, "Baseline full log");
@@ -173,7 +176,7 @@ function parseBaselinePolicy(project) {
     errors.push("baseline Full test command 不得吞掉失败或允许零测试通过");
   }
   if (policy.tieringMode === "progressive") {
-    if (!policy.fastCommand || /\[|\]|TODO|<[^>]+>/i.test(policy.fastCommand)) {
+    if (missingCommand(policy.fastCommand)) {
       errors.push("progressive 模式必须填写有效的 Fast test command");
     } else if (policy.fastCommand.trim() === policy.fullCommand.trim() || /\|\|\s*true|--passWithNoTests/i.test(policy.fastCommand)) {
       errors.push("Fast test command 必须与 Full test command 不同，且不得吞掉失败或允许零测试通过");
@@ -249,11 +252,34 @@ function validateBatchResult(batch, paths, state, errors) {
   } else errors.push("批测 status 必须是 pass、fail 或 inconclusive");
 }
 
-function validateAdjacentLog(project, batch, state) {
+// Retries replace the live entry. A preflight can move to another round while
+// keeping its attempt number, leaving its numbered archives in the old round.
+function* adjacentHistory(project, state, errors) {
+  const preflights = state.final_audit.preflight_batches;
+  yield* preflights;
+  const attempts = [null, ...preflights.map(item => item.attempt)];
+  for (const round of state.rounds) {
+    if (round.adjacent_batch) yield round.adjacent_batch;
+    for (const attempt of attempts) {
+      const dir = path.dirname(adjacentReportPath(project, round.round, attempt));
+      if (!fs.existsSync(dir)) continue;
+      const heading = attempt ? "Reviewctl Final Adjacent Batch Evidence" : "Reviewctl Adjacent Batch Evidence";
+      for (const name of fs.readdirSync(dir)) {
+        if (!/^adjacent-batch-attempt-\d+\.md$/.test(name)) continue;
+        const file = path.join(dir, name);
+        const parsed = parseJsonSection(fs.readFileSync(file, "utf8"), heading, file);
+        errors.push(...parsed.errors);
+        if (parsed.value) yield parsed.value;
+      }
+    }
+  }
+}
+
+function validateAdjacentLog(project, batch, state, round = batch.round ?? state.current_round) {
   const errors = [];
   const logPath = resolveEvidencePath(project, batch.log, errors, "adjacent batch log");
   if (!logPath) return errors;
-  const report = adjacentReportPath(project, batch.round ?? state.current_round, batch.attempt);
+  const report = adjacentReportPath(project, round, batch.attempt);
   if (isAdjacentReportName(logPath) || sameEvidenceFile(project, report, logPath)) {
     return ["--log 应指向 run-logged 的独立原始日志（如 adjacent.log），不能用 CLI 自动生成的 adjacent-batch.md 或其归档"];
   }
@@ -262,10 +288,12 @@ function validateAdjacentLog(project, batch, state) {
   } else if (!hasRunMarkers(logPath, batch.command, batch.exit_status)) {
     errors.push("adjacent batch log 必须记录唯一、精确的 COMMAND 和 EXIT_CODE");
   }
-  if (state && batch.attempt) {
-    const earlier = state.rounds.map((round) => round.adjacent_batch)
-      .concat(state.final_audit.preflight_batches.filter((prior) => prior.attempt < batch.attempt));
-    if (earlier.some((prior) => sameRunLog(project, prior?.log, logPath))) errors.push("终审前聚合必须使用本次独立运行的日志，不能引用轮末或此前终审 attempt 的日志");
+  for (const prior of adjacentHistory(project, state, errors)) {
+    // During validation the live batch itself is in state. During registration it isn't.
+    if (prior !== batch && sameRunLog(project, prior.log, logPath)) {
+      errors.push("相邻批测必须使用本次独立运行的日志，重跑请使用新的 --log 路径");
+      break;
+    }
   }
   return errors;
 }
@@ -660,7 +688,7 @@ function validateAdjacentBatch(project, round, state, data, errors, policy = par
   }
   const logPath = resolveEvidencePath(project, batch.log, errors, `round ${round.round} adjacent batch log`);
   if (logPath && sha256File(logPath) !== batch.log_sha256) errors.push(`round ${round.round}: adjacent batch 原始日志哈希不匹配`);
-  if (logPath) errors.push(...validateAdjacentLog(project, batch, state));
+  if (logPath) errors.push(...validateAdjacentLog(project, batch, state, round.round));
 }
 
 function validateRoundRegression(project, round, errors, { requireCurrentHead = true, baseline = parseBaselinePolicy(project) } = {}) {
@@ -775,7 +803,11 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
     errors.push(`final audit attempt ${attempt}: test_paths 必须覆盖所有已完成轮次的相邻测试`);
   }
   validateBatchFiles(project, state, policy, paths, batch, "final audit attempt " + attempt, errors);
-  const expected = historical ? state.final_audit.attempts.find(item => item.attempt === attempt)?.full_evidence?.tested_commit : gitHead(project);
+  // Once an audit starts, its preflight describes that revision. A later commit
+  // must not prevent reporting a failed audit or invalidate an archived run.
+  const started = state.final_audit_attempt === attempt && ["final_audit", "report"].includes(state.current_phase);
+  const expected = historical ? state.final_audit.attempts.find(item => item.attempt === attempt)?.full_evidence?.tested_commit
+    : started ? state.final_audit.started_head : gitHead(project);
   if (batch.tested_commit !== expected) errors.push(historical ? "历史聚合批测必须对应当时的审计提交" : `final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
   validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `final audit attempt ${attempt}`, errors);
   const resultErrors = [];

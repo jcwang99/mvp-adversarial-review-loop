@@ -90,7 +90,8 @@ function run(project, args, { expectFail = false } = {}) {
         command: testCandidate === "manual-steps.md" ? "manual" : "node --test reproduction",
         exit_status: testCandidate === "manual-steps.md" ? null : 0,
       };
-      write(project, `${evidence}/replay-review.md`, `# Replay Review\n\n**Status**: reproduced\n\n## Reviewctl Replay Evidence\n\n\`\`\`json\n${JSON.stringify(replayEvidence, null, 2)}\n\`\`\`\n`);
+      const replayStatus = args[args.indexOf("--reproduction-status") + 1];
+      write(project, `${evidence}/replay-review.md`, `# Replay Review\n\n**Status**: ${replayStatus}\n\n## Reviewctl Replay Evidence\n\n\`\`\`json\n${JSON.stringify(replayEvidence, null, 2)}\n\`\`\`\n`);
     }
   }
   if (!expectFail && args[0] === 'record-implementation' && args.includes('fixed')) {
@@ -357,6 +358,8 @@ test("validate rejects replay evidence when its reproduction file hash changes",
   });
   const report = path.join(project, evidence, "replay-review.md");
   const original = fs.readFileSync(report, "utf8");
+  fs.writeFileSync(report, original.replace("**Status**: reproduced", "**Status**: blocked"));
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /唯一 Status: reproduced/);
   fs.writeFileSync(report, original.replace('"exit_status": 0', '"exit_status": 1'));
   run(project, ["validate"]);
   fs.writeFileSync(report, original.replace('"exit_status": 0', '"exit_status": null'));
@@ -474,7 +477,7 @@ test("FUNC-001 completed rounds are rechecked by validate and finalize", () => {
   const project = makeProject();
   setupTwoCleanRounds(project);
   const audit = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, `${audit}/blind-scan.md`, "# Blind Scan\n\nChecked the fixture contract.\n");
+  write(project, `${audit}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
   write(project, audit + "/targeted-review.md", "# Targeted Review\n");
   const record = ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "0", "--auditor", "independent-auditor"];
   assert.match(String(run(project, record, { expectFail: true }).stderr), /full_suite/);
@@ -1238,7 +1241,7 @@ test("full happy path reaches converged", () => {
   assert.match(fs.readFileSync(path.join(project, ".review-evidence/round-2/final-audit/attempt-1/adjacent-batch-attempt-1.md"), "utf8"), /"status": "fail"/);
 
   const audit = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, `${audit}/blind-scan.md`, "# Blind Scan\n\nChecked the fixture contract.\n");
+  write(project, `${audit}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
   testPolicyFixtures.writeAuditEvidence(project, audit);
   run(project, [
     "record-audit",
@@ -1295,8 +1298,8 @@ test("final audit rejected issue at max_rounds can still converge", () => {
   run(project, ["advance", "--to", "final_audit"]);
 
   const audit = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, `${audit}/blind-scan.md`, "# Blind Scan\n\nChecked the fixture contract.\n");
-  testPolicyFixtures.writeAuditEvidence(project, audit);
+  write(project, `${audit}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
+  testPolicyFixtures.writeAuditEvidence(project, audit, "pass", 1);
   run(project, [
     "record-audit",
     "--attempt",
@@ -1690,9 +1693,10 @@ for (const issues of [0, 1]) test(`two unchanged progressive rounds reach a repo
   }
   run(project, ["advance", "--to", "final_audit"]);
   const dir = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, dir + "/blind-scan.md", "Checked the project contract. No findings.\n");
+  write(project, dir + "/blind-scan.md", "review_status: complete\nChecked the project contract.\n");
   const evidence = runFull(dir + "/output-full-suite.log");
-  write(project, dir + "/targeted-review.md", "### Overall Status\n**Status**: pass\n\n## Reviewctl Audit Evidence\n~~~json\n" + JSON.stringify(evidence) + "\n~~~\n");
+  write(project, dir + "/targeted-review.md", "review_status: complete\n### Overall Status\n**Status**: pass\n\n## Reviewctl Audit Evidence\n~~~json\n" + JSON.stringify(evidence) + "\n~~~\n");
+  if (issues) write(project, dir + "/inbox/FA-001/counterexample.md", "Possible issue.\n");
   const recordAudit = ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", String(issues), "--auditor", "audit-1"];
   if (!issues) {
     const full = path.join(project, evidence.full_suite.log);
@@ -2520,9 +2524,48 @@ test("deferred P0/P1 findings block both converged statuses", () => {
   }
 });
 
+test("incomplete scans and mismatched audit candidates cannot be recorded as a completed audit", () => {
+  const project = makeProject();
+  setupTwoCleanRounds(project);
+  const dir = ".review-evidence/round-2/final-audit/attempt-1";
+  testPolicyFixtures.writeAuditEvidence(project, dir);
+  const record = ["record-audit", "--attempt", "1", "--status", "complete", "--auditor", "audit", "--new-issues"];
+  const reject = (count, message) => assert.match(String(run(project, [...record, count], { expectFail: true }).stderr), message);
+  for (const status of ["partial", "blocked", "complete\nreview_status: partial"]) {
+    write(project, dir + "/blind-scan.md", "review_status: " + status + "\nReviewed the first file.\n");
+    reject("0", /blind-scan/);
+  }
+  write(project, dir + "/blind-scan.md", "review_status: complete\nChecked the contract.\n");
+  reject("1", /new_issues/);
+  write(project, dir + "/inbox/FA-001/manual-steps.md", "Reproduce\n");
+  reject("0", /FA-001/);
+  write(project, dir + "/inbox/FA-001/counterexample.md", "Claim\n");
+  run(project, [...record, "1"]);
+  run(project, ["advance", "--to", "adjudication"]);
+  const finding = ".review-evidence/round-2/R2-F001-FUNC";
+  write(project, finding + "/counterexample.md", "Claim\n");
+  write(project, finding + "/adjudication.md", "**Status**: needs-evidence\n");
+  const args = ["record-finding", "--id", "R2-F001-FUNC", "--role", "FUNC", "--source", "final-audit",
+    "--audit-attempt", "1", "--severity", "P2", "--decision", "needs-evidence", "--reproduction-status", "blocked",
+    "--needs-evidence-clarity", "unclear_claim", "--original-id"];
+  assert.match(String(run(project, [...args, "FA-002"], { expectFail: true }).stderr), /FA-002/);
+  run(project, [...args, "FA-001"]);
+  run(project, ["advance", "--to", "round_decision"]);
+});
+
 test("a failed final audit can report INCOMPLETE", () => {
   const project = makeProject();
   setupTwoCleanRounds(project);
+  // The scan started on the original HEAD. Passing tests on a later revision
+  // cannot complete that scan, but we must still be able to report the failure.
+  const dir = ".review-evidence/round-2/final-audit/attempt-1";
+  write(project, dir + "/blind-scan.md", "review_status: complete\nChecked existing code.\n");
+  write(project, "later.js", "module.exports = 42;\n");
+  testPolicyFixtures.git(project, ["add", "later.js"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "edit during audit"]);
+  testPolicyFixtures.writeAuditEvidence(project, dir);
+  const complete = ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "0", "--auditor", "test-auditor"];
+  assert.match(String(run(project, complete, { expectFail: true }).stderr), /HEAD/);
   run(project, [
     "record-audit", "--attempt", "1", "--status", "failed", "--new-issues", "0",
     "--auditor", "test-auditor",
@@ -2546,8 +2589,8 @@ test("re-entered final audit requires its own recorded result", () => {
   }
   run(project, ["advance", "--to", "final_audit"]);
   const audit1 = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, `${audit1}/blind-scan.md`, "# Blind Scan\n\nChecked the fixture contract.\n");
-  testPolicyFixtures.writeAuditEvidence(project, audit1);
+  write(project, `${audit1}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
+  testPolicyFixtures.writeAuditEvidence(project, audit1, "pass", 1);
   run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "1", "--auditor", "test-auditor"]);
   run(project, ["advance", "--to", "adjudication"]);
 
@@ -2584,7 +2627,7 @@ test("re-entered final audit requires its own recorded result", () => {
   writeJson(project, ".review-evidence/state.json", unrecordedAttempt2);
 
   const audit2 = ".review-evidence/round-3/final-audit/attempt-2";
-  write(project, `${audit2}/blind-scan.md`, "# Blind Scan\n\nChecked the fixture contract.\n");
+  write(project, `${audit2}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
   testPolicyFixtures.writeAuditEvidence(project, audit2);
   run(project, ["record-audit", "--attempt", "2", "--status", "complete", "--new-issues", "0", "--auditor", "second-auditor"]);
   run(project, ["advance", "--to", "report"]);
@@ -2602,8 +2645,8 @@ test("final audit reopens the same round for two repairs before adjacent batchin
   const project = makeProject();
   setupTwoCleanRounds(project);
   const audit = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, `${audit}/blind-scan.md`, "Checked both cases.\n");
-  testPolicyFixtures.writeAuditEvidence(project, audit);
+  write(project, `${audit}/blind-scan.md`, "review_status: complete\nChecked both cases.\n");
+  testPolicyFixtures.writeAuditEvidence(project, audit, "pass", 2);
   run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "2", "--auditor", "auditor"]);
   run(project, ["advance", "--to", "adjudication"]);
   const state = () => JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json")));
@@ -2666,8 +2709,8 @@ test("accepted final-audit finding can trigger a new round and re-audit", () => 
   }
   run(project, ["advance", "--to", "final_audit"]);
   const audit1 = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, `${audit1}/blind-scan.md`, "# Blind Scan\n\nChecked the fixture contract.\n");
-  testPolicyFixtures.writeAuditEvidence(project, audit1, "fail");
+  write(project, `${audit1}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
+  testPolicyFixtures.writeAuditEvidence(project, audit1, "fail", 1);
   assertCommandFails(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "0", "--auditor", "test-auditor"]);
   run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "1", "--auditor", "test-auditor"]);
   run(project, ["advance", "--to", "adjudication"]);
@@ -2721,7 +2764,7 @@ test("accepted final-audit finding can trigger a new round and re-audit", () => 
   run(project, ["advance", "--to", "final_audit"]);
 
   const audit2 = ".review-evidence/round-3/final-audit/attempt-2";
-  write(project, `${audit2}/blind-scan.md`, "# Blind Scan\n\nChecked the fixture contract.\n");
+  write(project, `${audit2}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
   testPolicyFixtures.writeAuditEvidence(project, audit2);
   run(project, ["record-audit", "--attempt", "2", "--status", "complete", "--new-issues", "0", "--auditor", "second-auditor"]);
   run(project, ["advance", "--to", "report"]);

@@ -134,7 +134,8 @@ function writeVerificationEvidence(project, evidenceDir, finding, risk = 'normal
   appendReport(project, evidenceDir + '/verification-result.md', 'Reviewctl Verification Evidence', evidence);
 }
 
-function writeAuditEvidence(project, dir, status = "pass") {
+function writeAuditEvidence(project, dir, status = "pass", issues = 0) {
+  for (let i = 1; i <= issues; i++) write(project, `${dir}/inbox/FA-${String(i).padStart(3, "0")}/counterexample.md`, "Contract mismatch.\n");
   const suite = fullSuite(project, dir, git(project, ["rev-parse", "HEAD^{tree}"]));
   suite.tested_commit = git(project, ["rev-parse", "HEAD"]);
   if (status === "fail") {
@@ -143,7 +144,7 @@ function writeAuditEvidence(project, dir, status = "pass") {
     suite.test_counts = { total: 1, passed: 0, failed: 1, skipped: 0 };
     write(project, suite.log, "COMMAND=node --test\nfixture assertion failed\nEXIT_CODE=1\n");
   }
-  write(project, dir + "/targeted-review.md", `### Overall Status\n**Status**: ${status}\n`);
+  write(project, dir + "/targeted-review.md", `review_status: complete\n### Overall Status\n**Status**: ${status}\n`);
   appendReport(project, dir + "/targeted-review.md", "Reviewctl Audit Evidence", { full_suite: suite });
 }
 

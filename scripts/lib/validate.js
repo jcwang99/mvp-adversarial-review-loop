@@ -312,13 +312,18 @@ function hasFormalReproduction(project, round, number, layout = testPolicy.readL
     entry.isFile() && isReproductionTestFile(entry.name, layout, round, number));
 }
 
-function validateReplayEvidence(project, evidenceDir, label, errors, git = commitChecks(project)) {
+function validateReplayEvidence(project, evidenceDir, label, errors, expectedStatus, git = commitChecks(project)) {
   const filename = path.join(evidenceDir, "replay-review.md");
   if (!exists(filename)) {
     errors.push(label + ": 缺少 replay-review.md（独立复现审查）");
     return;
   }
-  const parsed = testPolicy.parseJsonSection(fs.readFileSync(filename, "utf8"), "Reviewctl Replay Evidence", "Reviewctl Replay Evidence");
+  const report = fs.readFileSync(filename, "utf8");
+  const statuses = reportDecisions(report, "status");
+  if (statuses.length !== 1 || statuses[0] !== expectedStatus) {
+    errors.push(`${label}: replay-review.md 正文须有唯一 Status: ${expectedStatus}`);
+  }
+  const parsed = testPolicy.parseJsonSection(report, "Reviewctl Replay Evidence", "Reviewctl Replay Evidence");
   errors.push(...parsed.errors.map((error) => label + ": " + error));
   const evidence = parsed.value;
   if (!evidence) return;
@@ -388,7 +393,7 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
   if (requiresReplay && !hasReproduction(evidenceDir)) {
     errors.push(`${label}: 缺少 reproduce.* 或 manual-steps.md`);
   }
-  if (requiresReplay) validateReplayEvidence(project, evidenceDir, label, errors, git);
+  if (requiresReplay) validateReplayEvidence(project, evidenceDir, label, errors, finding.reproduction_status, git);
   if (
     finding.decision === "accepted" &&
     !cleanedFinalFinding &&
@@ -719,14 +724,27 @@ function auditEvidence(project, attempt, errors, requiredCommit, state, baseline
   const blind = file("blind-scan.md");
   const targeted = file("targeted-review.md");
   if (!blind || !targeted) return null;
-  if (!fs.readFileSync(blind, "utf8").split(/\r?\n/).some((line) => line.trim() && !line.trim().startsWith("#"))) errors.push(label + ": blind-scan.md 缺少扫描结果");
-  const inbox = path.join(project, dir, "inbox");
-  const candidates = listDirs(inbox).filter((id) => AUDIT_TEMP_ID.test(id) &&
-    fs.statSync(path.join(inbox, id, "counterexample.md"), { throwIfNoEntry: false })?.isFile());
-  if (candidates.length > attempt.new_issues) {
-    errors.push(`${label}: new_issues=${attempt.new_issues} 小于 inbox 候选数（${candidates.join(", ")}）`);
-  }
+  const scan = fs.readFileSync(blind, "utf8");
   const report = fs.readFileSync(targeted, "utf8");
+  for (const [name, body] of [["blind-scan.md", scan], ["targeted-review.md", report]]) {
+    const statuses = reportDecisions(body, "review_status");
+    if (statuses.length !== 1 || statuses[0] !== "complete") {
+      errors.push(`${label}: ${name} 正文须有唯一的 review_status: complete，未完成请补查或登记 failed`);
+    }
+  }
+  if (!scan.split(/\r?\n/).some(line => line.trim() && !/^\s*(?:#|[-* ]*review_status\s*:)/i.test(line))) errors.push(label + ": blind-scan.md 缺少扫描结果");
+  const inbox = path.join(project, dir, "inbox");
+  const candidates = listDirs(inbox);
+  for (const id of candidates) {
+    if (!AUDIT_TEMP_ID.test(id)) errors.push(`${label}: inbox 候选目录须使用 FA-001 格式：${id}`);
+    else {
+      const counter = file(path.join("inbox", id, "counterexample.md"));
+      if (counter && !fs.readFileSync(counter, "utf8").trim()) errors.push(`${label}: ${id} 的 counterexample.md 为空`);
+    }
+  }
+  if (candidates.length !== attempt.new_issues) {
+    errors.push(`${label}: new_issues=${attempt.new_issues} 与 inbox 候选数 ${candidates.length} 不一致（${candidates.join(", ") || "无"}）`);
+  }
   const assessments = reportDecisions(report, "overall\\s+status");
   const validAssessment = assessments.length === 1 && ["pass", "fail"].includes(assessments[0]);
   if (!validAssessment) errors.push(`${label}: targeted-review.md 的 Overall Status 必须恰有一个明确的 pass 或 fail`);
@@ -785,7 +803,7 @@ function validateAudits(project, state, errors, data, baseline) {
         const recordedIds = new Set(findings.flatMap((finding) => finding.original_ids));
         const missing = evidence.candidate_ids.filter((id) => !recordedIds.has(id));
         const settled = forReport || state.current_round > attempt.round || state.final_audit_attempt > attempt.attempt;
-        if (findings.length + missing.length > attempt.new_issues || (settled && findings.length !== attempt.new_issues)) {
+        if (findings.some(item => item.original_ids.length !== 1) || findings.length + missing.length !== attempt.new_issues || (settled && missing.length)) {
           errors.push(`audit attempt ${attempt.attempt}: 已登记 ${findings.length} 个 finding，new_issues=${attempt.new_issues}，未裁决 inbox 候选：${missing.join(", ") || "无"}`);
         }
       }

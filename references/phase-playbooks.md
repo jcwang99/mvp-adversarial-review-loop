@@ -223,7 +223,9 @@ reviewctl optimistic-start --id ID --worktree <仓库外路径> --risk-assessmen
 reviewctl optimistic-record --id ID --candidate-commit SHA --test-status pass --quality-status pass --test-log PATH --quality-log PATH
 ```
 
-候选预检在 `progressive` 模式下运行 fast，在 `default` 下运行 impacted，在 `full-everywhere` 下运行 full。在分配的候选分支上用 `run-logged --candidate` 运行，质量检查另加 `--quality`。两项通过后登记，CLI 核对本次分支、tree、命令和退出码，再归档到 `.review-evidence/optimistic/<finding>/attempt-<N>/`。重开会递增 `attempt` 并清空当前日志引用。查看预检结果时取当前记录的 `test_log` 和 `quality_log`。
+候选预检在 `progressive` 模式下运行 fast，在 `default` 下运行 impacted，在 `full-everywhere` 下运行 full。先提交候选，在分配的 worktree 根目录和分支上用 `run-logged --candidate` 运行，质量检查另加 `--quality`。两份日志分别使用新路径，优先保存在候选 worktree 外，或放在该 worktree 中已被 Git 忽略的 `.review-evidence/` 下。运行前后须无暂存或未暂存改动、无额外未跟踪源码，分支和 HEAD 不变。预检中途切换分支、修改文件或移动 HEAD 时，保留失败日志，核对后另选路径重跑。
+
+登记和提升时 CLI 核对实际仓库、worktree、分支、HEAD 和工作区。登记时还会核对两份日志中的 worktree、分支、完整提交 SHA、tree、命令和退出码，再归档到 `.review-evidence/optimistic/<finding>/attempt-<N>/`。旧日志缺少提交或 worktree 标记时须重新预检。归档中断可用同一份原始日志重试。重开会递增 `attempt` 并清空当前日志引用。查看预检结果时取当前记录的 `test_log` 和 `quality_log`。
 
 轮到该 finding 成为 `repair` 的 `active_finding` 时，若主 HEAD 已前进，先在新 HEAD 重放 focused 反例（手工项依原步骤）并复核风险。若反例已通过，按 §3.1 核实 `already_fixed`。风险升高时走正式修复。仍属普通风险且 RED 时运行以下命令。
 
@@ -233,7 +235,9 @@ reviewctl optimistic-promote --id ID
 
 基准相同时直接应用候选补丁。主 HEAD 前进时，CLI 用 `git merge-tree --write-tree` 预演合并。跨提交提升需要本地 Git 支持该命令，且相对新 HEAD 的文件路径、前后内容和文件模式均须与原补丁一致。主工作树有用户改动时保留 `candidate_green`，待其干净后重试。历史分叉或补丁变化记为 `stale`，合并或应用冲突记为 `conflict`。这两种情况转回正式修复，可参考原 worktree。
 
-提升成功后补丁进入主工作树和暂存区，`promotion_head` 记录集成起点。按 §3.1 在集成后的代码上运行正式 GREEN 和质量门禁，执行 `guard-commit`、提交，再由独立代理验证正式提交。候选预检日志只对应候选 tree。完成或放弃时用 `optimistic-discard --id ID` 清理 worktree。
+提升成功后补丁进入主工作树和暂存区，`promotion_head` 记录集成起点。按 §3.1 在集成后的代码上运行正式 GREEN 和质量门禁，执行 `guard-commit`、提交，再由独立代理验证正式提交。候选预检日志只对应候选 tree。
+
+完成或放弃时用 `optimistic-discard --id ID` 清理 worktree。重复清理已标记 `discarded` 的记录不会触碰原路径。仓库或分支不符、已登记的 HEAD 改变、存在未提交或未跟踪文件时保留现场。Git 忽略的文件也会阻止清理，唯一例外是本次已登记且内容与归档完全一致的原始日志。核对归属，保留用户文件和未归档日志，移出需保留的文件后再重试，不要强制删除。
 
 ### 3.1 正式修复
 
@@ -326,11 +330,11 @@ reviewctl optimistic-promote --id ID
 ### 6.2 第二阶段：定向复核
 
 - 第一阶段保存后，提供所有 accepted finding、未结的范围内 needs-evidence P0/P1、原始证据路径、修复测试路径和提交。
-- 在当前审计 HEAD 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。
+- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。
 - 要求逐项复核修复有效性、回归、测试覆盖、遗留风险。
 - 在 `targeted-review.md` 的 `## Reviewctl Audit Evidence` 小节内写一个 JSON 代码块，顶层 `full_suite` 沿用轮末格式，包含 `tested_commit`。日志固定为本 attempt 的 `output-full-suite.log`。full 失败且发现新问题时记录 `fail`、实际非零退出码并转裁决；收敛要求最近一次终审 full 通过。
-- 运行 `reviewctl record-audit --attempt K --status complete --new-issues N --auditor NAME` 记录结果；审计代理身份写入 state 和 `blind-scan.md`。审计无法完成时可用 `--status failed` 记录（不要求两份报告），随后从 `final_audit` 进入 `report` 并 `finalize --status incomplete`；已记录的 attempt 不能覆盖。登记后按 CLI 提示显式运行 `advance --to report`（失败或无新问题）或 `advance --to adjudication`（完成且有新问题）。
-- `new_issues=N` 表示该 attempt 报告了 N 个新问题；进入 `adjudication` 后必须为这 N 个问题各记录一个 `source=final-audit`、`audit_attempt=K` 的 finding（重复项也要记录并裁决/去重），否则 `advance --to round_decision` 和 `finalize` 都会拒绝。仅记录 1 个 rejected finding 不能代表 N 个问题已裁决。
+- `blind-scan.md` 和 `targeted-review.md` 各在正文单独写一行 `review_status: complete`，缺口未补齐时按实际填 `partial` 或 `blocked`。两阶段均完成后运行 `reviewctl record-audit --attempt K --status complete --new-issues N --auditor NAME` 记录结果；审计代理身份写入 state 和 `blind-scan.md`。审计无法完成时可用 `--status failed` 记录（不要求两份报告），随后从 `final_audit` 进入 `report` 并 `finalize --status incomplete`；已记录的 attempt 不能覆盖。登记后按 CLI 提示显式运行 `advance --to report`（失败或无新问题）或 `advance --to adjudication`（完成且有新问题）。
+- `new_issues=N` 须与两阶段合计的 N 个 `inbox/FA-XXX/` 目录一致，每个目录保留非空 `counterexample.md`，每个标准 ID 对应一个 FA 编号；进入 `adjudication` 后必须为这 N 个问题各记录一个 `source=final-audit`、`audit_attempt=K` 的 finding（重复项也要记录并裁决/去重），否则 `advance --to round_decision` 和 `finalize` 都会拒绝。仅记录 1 个 rejected finding 不能代表 N 个问题已裁决。
 
 ### 6.3 发现新问题
 

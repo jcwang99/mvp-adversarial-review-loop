@@ -64,9 +64,10 @@ function project(t) {
     return { ...selected, log, exit: run.status, testCount: Number(count[1]), failedCount: Number(failed[1]) };
   };
   const record = (run, attempt = 1, commit = git("rev-parse", "HEAD")) => cli("record-final-adjacent-batch", "--attempt", String(attempt), "--status", run.exit ? "fail" : "pass", "--command", run.command, "--exit-status", String(run.exit), "--tree-hash", policy.gitTree(root, commit), "--tested-commit", commit, "--log", run.log, "--test-count", String(run.testCount), "--failed-count", String(run.failedCount), ...(run.exit ? ["--failed-finding", "R1-F001-FUNC"] : []));
-  const recordRound = (run) => cli("record-adjacent-batch", "--status", "pass", "--command", run.command,
-    "--exit-status", "0", "--tree-hash", policy.gitTree(root, "HEAD"), "--tested-commit", git("rev-parse", "HEAD"),
-    "--log", run.log, "--test-count", String(run.testCount), "--failed-count", "0");
+  const recordRound = (run) => cli("record-adjacent-batch", "--status", run.exit ? "fail" : "pass", "--command", run.command,
+    "--exit-status", String(run.exit ?? 0), "--tree-hash", policy.gitTree(root, "HEAD"), "--tested-commit", git("rev-parse", "HEAD"),
+    "--log", run.log, "--test-count", String(run.testCount), "--failed-count", String(run.failedCount ?? 0),
+    ...(run.exit ? ["--failed-finding", "R2-F001-FUNC"] : []));
   const roundErrors = (number) => {
     const state = readState();
     const result = [];
@@ -139,6 +140,32 @@ test("aggregate evidence rejects stale HEAD, changed tests, mismatched command a
 });
 
 for (const scope of ["round", "all"]) {
+  test("archived " + scope + " pass cannot replace a failure by path or copied run ID", t => {
+    const p = project(t);
+    const record = scope === "all" ? p.record : p.recordRound;
+    const plan = p.plan(scope);
+    const first = { ...plan, log: ".review-evidence/first.log", exit: 0, testCount: plan.test_paths.length, failedCount: 0 };
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    execFileSync(process.execPath, [CLI, "run-logged", "--command", plan.command, "--log", first.log], { cwd: p.root, env });
+    record(first);
+    const copy = ".review-evidence/copy.log";
+    fs.copyFileSync(path.join(p.root, first.log), path.join(p.root, copy));
+    const file = plan.test_paths[0];
+    const original = fs.readFileSync(path.join(p.root, file), "utf8");
+    p.write(file, "require('node:test')('changed', () => require('node:assert').fail());\n");
+    const failed = p.execute(scope);
+    assert.equal(failed.failedCount, 1);
+    record(failed);
+    const before = p.readState();
+    assert.throws(() => record(first), /独立.*日志|新的 --log/);
+    assert.throws(() => record({ ...first, log: copy }), /独立.*日志|新的 --log/);
+    assert.deepEqual(p.readState(), before);
+    p.write(file, original);
+    record(p.execute(scope));
+    assert.equal(scope === "all" ? p.errors() : p.roundErrors(2), "");
+  });
+
   test("adjacent " + scope + " cannot overwrite its own raw log with the generated report", (t) => {
     const p = project(t);
     const plan = p.plan(scope);
@@ -163,6 +190,28 @@ for (const scope of ["round", "all"]) {
     assert.equal(scope === "all" ? p.errors() : p.roundErrors(2), "");
   });
 }
+
+test("aggregate retries remember earlier rounds and allow identical independent unmarked logs", t => {
+  const p = project(t);
+  const plan = p.plan("all");
+  const run = { ...plan, exit: 0, testCount: plan.test_paths.length, failedCount: 0 };
+  const raw = "COMMAND=" + plan.command + "\nEXIT_CODE=0\n";
+  const prior = ".review-evidence/earlier.log";
+  p.write(prior, raw);
+  p.record({ ...run, log: prior });
+  const state = p.readState();
+  state.current_round = state.rounds_consumed = 3;
+  state.rounds.push({ ...state.rounds[1], round: 3 });
+  p.save(state, p.readData());
+  const log = ".review-evidence/failed.log";
+  p.write(log, raw.replace("EXIT_CODE=0", "EXIT_CODE=1"));
+  p.record({ ...run, log, exit: 1, failedCount: 1 });
+  assert.throws(() => p.record({ ...run, log: prior }), /独立.*日志|新的 --log/);
+  const fresh = ".review-evidence/fresh.log";
+  p.write(fresh, raw);
+  p.record({ ...run, log: fresh });
+  assert.equal(p.errors(), "");
+});
 
 test("log command matching is exact and replays preserve the prior log", (t) => {
   const p = project(t);
@@ -257,6 +306,24 @@ test("baseline rejects a directory-only command without exact path substitution"
   const file = path.join(p.root, ".review-evidence/baseline.md");
   fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("node --test {test_paths}", "node --test tests/review/verifications"));
   assert.throws(() => p.cli("adjacent-plan", "--scope", "all"), /test_paths/);
+});
+
+test("pytest parameterized node IDs are commands while template placeholders are rejected", t => {
+  const p = project(t);
+  const file = ".review-evidence/baseline.md";
+  const baseline = fs.readFileSync(path.join(p.root, file), "utf8").replace("Tiering mode: default", "Tiering mode: progressive");
+  const command = "python -m pytest -q test_calc.py::test_calc[1]";
+  const selected = baseline.replace("Focused test command: node --test", "Focused test command: " + command)
+    .replace("Impacted test command: node --test", "Impacted test command: " + command)
+    .replace("Fast test command: node --test --test-name-pattern=fast", "Fast test command: " + command)
+    .replace("Full test command: node --test", "Full test command: " + command + " test_more.py");
+  p.write(file, selected);
+  p.write(".review-evidence/baseline-full.log", "COMMAND=" + command + " test_more.py\nEXIT_CODE=0\n");
+  assert.deepEqual(policy.parseBaselinePolicy(p.root).errors, []);
+  for (const placeholder of ["[反例/单模块]", "pytest [path]", "pytest --rootdir=[path]", "pytest <path>", "TODO"]) {
+    p.write(file, selected.replace(command, placeholder));
+    assert.match(policy.parseBaselinePolicy(p.root).errors.join(), /Focused test command/);
+  }
 });
 
 test("Cargo requires explicit target selectors or a path-aware runner", (t) => {

@@ -23,11 +23,11 @@
 
 报告使用精确的二级标题和单个 JSON 代码块。完整示例见[证据结构](evidence-structure.md)。
 
-- **Reviewctl Replay Evidence** 记录 `tested_commit`、`tested_tree_hash`、`test_path`、`test_sha256`、`command` 和数值 `exit_status`。人工项将本 finding 的 `manual-steps.md` 与哈希配对，使用 `"command":"manual","exit_status":null`。纯 Markdown 人工修复在守卫和实施登记时均加 `--manual`。
+- **Reviewctl Replay Evidence** 在 `replay-review.md` 正文写唯一一行 `**Status**: reproduced` 或 `**Status**: not-reproduced`，须与登记结果一致。JSON 记录 `tested_commit`、`tested_tree_hash`、`test_path`、`test_sha256`、`command` 和数值 `exit_status`。人工项将本 finding 的 `manual-steps.md` 与哈希配对，使用 `"command":"manual","exit_status":null`。纯 Markdown 人工修复在守卫和实施登记时均加 `--manual`。
 - **Reviewctl GREEN Evidence** 记录 `quality_checks` 与 `full_suite`。progressive 普通 P2/P3 可用 `fast_suite`，附 `fast_profile` 与 `risk_assessment`。命令复制 baseline 对应值。记录实际 `status`、`exit_status`、`run_location`、`log`、测试计数和增减原因。`workspace_clean_before/after` 均须是布尔值 true，不能用未隔离的改动冒充干净工作区。
 - **核对 tree**。测试前后 `tree_hash_before` 和 `tree_hash_after` 相同。提交守卫比对 `git write-tree`，登记 fixed 比对 `git rev-parse "<修复提交>^{tree}"`。格式化改变被测内容时重新验证受影响的门禁。
 - **Reviewctl Verification Evidence** 使用当前 HEAD。`regression` 记录实际范围、命令、日志、提交、tree 和计数。impacted 附影响路径、目标和依赖闭包。full 附 `full_test_suite`，两处字段须一致。无法生成两个相邻测试时写 `--adjacent-reason`。
-- **Reviewctl Audit Evidence** 在 `targeted-review.md` 记录本 attempt 的 `full_suite`、`tested_commit` 和独立日志 `output-full-suite.log`，另写唯一的 `Overall Status`。
+- **Reviewctl Audit Evidence** 盲扫和定向复核两份报告的正文各写一行 `review_status: complete`，未完成按阶段手册处理。核对本次 `inbox/FA-XXX/` 目录数与 `--new-issues` 一致。再在 `targeted-review.md` 记录本 attempt 的 `full_suite`、`tested_commit` 和独立日志 `output-full-suite.log`，另写唯一的 `Overall Status`。
 
 ## 测试日志和相邻批测
 

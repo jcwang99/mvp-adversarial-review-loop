@@ -13,7 +13,7 @@ const project = fs.mkdtempSync(path.join(os.tmpdir(), "reviewctl-optimistic-"));
 execFileSync("git", ["init", "-q"], { cwd: project });
 execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: project });
 execFileSync("git", ["config", "user.name", "Review Test"], { cwd: project });
-write(project, ".gitignore", ".review-evidence/\n");
+write(project, ".gitignore", ".review-evidence/\n.env\n");
 write(project, "src.js", "module.exports = 1;\n");
 execFileSync("git", ["add", "."], { cwd: project });
 execFileSync("git", ["commit", "-qm", "init"], { cwd: project });
@@ -72,6 +72,37 @@ write(project, "tests/review/reproductions/r1_f001_fix.test.js", "test\n");
 write(project, ".review-evidence/round-1/R1-F001-FUNC/replay-review.md", "replayed\n");
 start(first, worktree);
 start(second, otherWorktree);
+// Refuse ignored data even when ordinary git status is empty.
+for (const file of [".env", ".review-evidence/local.txt"]) {
+  write(worktree, file, "private fixture\n");
+  assert.throws(() => discard(first), /ignored/);
+  assert.equal(entry(first).status, "started");
+  assert.equal(fs.readFileSync(path.join(worktree, file), "utf8"), "private fixture\n");
+  fs.unlinkSync(path.join(worktree, file));
+}
+const probe = (name, command = "node test.js --impacted") => {
+  const log = path.join(project, ".review-evidence", name + ".log");
+  assert.throws(() => run(worktree, ["run-logged", "--candidate", "--command", command, "--log", log]), /候选预检/);
+  if (fs.existsSync(log)) {
+    const text = fs.readFileSync(log, "utf8");
+    assert.match(text, /RUN_ERROR=/);
+    assert.doesNotMatch(text, /REVIEWCTL_END=/);
+  }
+};
+write(worktree, "src.js", "module.exports = 999;\n");
+probe("unstaged");
+git(worktree, ["add", "src.js"]);
+probe("staged");
+git(worktree, ["restore", "--source=HEAD", "--staged", "--worktree", "src.js"]);
+write(worktree, "extra.js", "user work\n");
+probe("untracked");
+fs.unlinkSync(path.join(worktree, "extra.js"));
+probe("writes-source", "node -e \"require('fs').appendFileSync('src.js','// generated')\"");
+git(worktree, ["restore", "src.js"]);
+probe("moves-head", "git commit --allow-empty -qm move");
+probe("moves-branch", "git checkout -qb switched");
+assert.throws(() => discard(first), /候选分支/);
+git(worktree, ["checkout", "-q", entry(first).branch]);
 // Promotion applies the entire base-to-candidate diff, including earlier commits.
 const transientFile = "tests/review/candidates/temporary.test.js";
 write(worktree, transientFile, "// transient review artifact\n");
@@ -95,9 +126,26 @@ function record(id, { candidate, testLog, qualityLog }) {
 function recordCandidate(id, dir) {
   record(id, precheck(dir));
 }
-assert.throws(() => recordCandidate(first, worktree), /禁止文件/);
+const forbidden = precheck(worktree);
+assert.throws(() => record(first, forbidden), /禁止文件/);
+// Unarchived logs from rejected attempts must be preserved outside the worktree.
+for (const log of [forbidden.testLog, forbidden.qualityLog]) {
+  fs.renameSync(path.join(worktree, log), path.join(project, log));
+}
 git(worktree, ["rm", "--", transientFile]);
 git(worktree, ["commit", "-qm", "remove temporary artifact"]);
+const original = precheck(worktree);
+git(worktree, ["checkout", "-qb", "other-branch"]);
+assert.throws(() => record(first, original), /候选分支/);
+git(worktree, ["checkout", "-q", entry(first).branch]);
+write(worktree, "src.js", "module.exports = 999;\n");
+assert.throws(() => record(first, original), /未提交/);
+git(worktree, ["restore", "src.js"]);
+git(worktree, ["commit", "--allow-empty", "-qm", "same tree different commit"]);
+assert.throws(() => record(first, { ...original, candidate: git(worktree, ["rev-parse", "HEAD"]) }), /候选 HEAD/);
+for (const log of [original.testLog, original.qualityLog]) {
+  fs.renameSync(path.join(worktree, log), path.join(project, log));
+}
 recordCandidate(first, worktree);
 function commitFile(dir, file, contents) {
   write(dir, file, contents);
@@ -112,7 +160,13 @@ const testArchive = path.join(project, old.test_log);
 const qualityArchive = path.join(project, old.quality_log);
 const firstTest = fs.readFileSync(testArchive);
 const firstQuality = fs.readFileSync(qualityArchive);
+const savedTest = old.log_sources[0];
+fs.appendFileSync(savedTest, "local notes\n");
+assert.throws(() => discard(second), /ignored/);
+assert.match(fs.readFileSync(savedTest, "utf8"), /local notes/);
+fs.writeFileSync(savedTest, firstTest);
 discard(second);
+assert.equal(fs.existsSync(otherWorktree), false);
 start(second, otherWorktree);
 const pending = entry(second);
 assert.equal(pending.status, "started");
@@ -147,6 +201,10 @@ assert.deepEqual(fs.readFileSync(qualityArchive), firstQuality);
 assert.equal(entry(first).base_commit, entry(second).base_commit);
 assert.deepEqual(entry(first).touched_files, ["src.js"]);
 assert.throws(() => promote(second), /active_finding/);
+git(worktree, ["checkout", "-q", "other-branch"]);
+assert.throws(() => promote(first), /候选分支/);
+assert.equal(entry(first).status, "candidate_green");
+git(worktree, ["checkout", "-q", entry(first).branch]);
 promote(first);
 assert.equal(git(project, ["show", ":src.js"]), "module.exports = 2;");
 git(project, ["commit", "-qm", "land first candidate"]);
@@ -180,6 +238,13 @@ assert.equal(git(project, ["rev-parse", ":other.js"]), git(otherWorktree, ["rev-
 git(project, ["commit", "-qm", "land second candidate"]);
 discard(second);
 
+// Reusing a discarded path must not give the old finding authority over it.
+start(second, worktree);
+discard(first);
+assert.equal(git(worktree, ["branch", "--show-current"]), entry(second).branch);
+assert.equal(entry(second).status, "started");
+discard(second);
+
 // A clean textual merge in the same file would still change the prechecked patch.
 const lines = Array.from({ length: 15 }, (_, index) => "// line " + index + "\n").join("");
 commitFile(project, "other.js", lines);
@@ -208,4 +273,14 @@ commitFile(otherWorktree, "independent.js", "module.exports = 4;\n");
 recordCandidate(second, otherWorktree);
 git(project, ["checkout", "--detach", "-q", "HEAD~1"]);
 assertRejected("stale");
+
+// A different repository can occupy the same path with the same ref and SHA.
+start(second, otherWorktree);
+const replacement = entry(second);
+git(project, ["worktree", "remove", otherWorktree]);
+git(project, ["clone", "-q", "--branch", replacement.branch, project, otherWorktree]);
+assert.equal(git(otherWorktree, ["rev-parse", "HEAD"]), replacement.base_commit);
+assert.throws(() => discard(second), /不属于本仓库/);
+assert.equal(git(otherWorktree, ["branch", "--show-current"]), replacement.branch);
+assert.equal(entry(second).status, "started");
 console.log("optimistic repair lifecycle passed");
