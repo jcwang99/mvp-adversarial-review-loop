@@ -85,7 +85,7 @@ function reportDecisions(markdown, label) {
     }
     const field = line.replace(/^#{1,6}\s+/, "").match(inline);
     const status = inSection && line.match(/^Status\s*:\s*(.*)$/i);
-    if (field || status || awaitingValue || (inSection && /^(pass|fail)\.?$/i.test(line))) {
+    if (field || status || awaitingValue || (inSection && /^(pass|fail|blocked|inconclusive)\.?$/i.test(line))) {
       const text = (field || status)?.[1] ?? line;
       decisions.push(text.trim().replace(/\.$/, "").replace(/^([*_`])(.+)\1$/, "$2").toLowerCase());
       awaitingValue = false;
@@ -95,9 +95,9 @@ function reportDecisions(markdown, label) {
   return decisions;
 }
 
-function verdictIsPass(markdown) {
+function verdictMatches(markdown, expected = "pass") {
   const verdicts = reportDecisions(markdown, "(?:final\\s+)?verdict");
-  return verdicts.length > 0 && verdicts.every((value) => value === "pass");
+  return verdicts.length > 0 && verdicts.every((value) => (value === "blocked" ? "inconclusive" : value) === expected);
 }
 
 function extractSection(markdown, heading) {
@@ -445,10 +445,8 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
       errors.push(`${label}: 缺少 verification-result.md`);
     } else {
       const verification = fs.readFileSync(verificationPath, "utf8");
-      if (!/Final Verdict|##\s+Verdict/i.test(verification)) {
-        errors.push(`${label}: verification-result.md 缺少 Verdict`);
-      } else if (finding.verification === "pass" && !verdictIsPass(verification)) {
-        errors.push(`${label}: verification-result.md 的 Final Verdict 不是 pass`);
+      if (!verdictMatches(verification, finding.verification)) {
+        errors.push(`${label}: verification-result.md 的 Final Verdict 与 ${finding.verification} 不一致`);
       }
       if (finding.manual === true && !/manual|人工复测/i.test(verification)) {
         errors.push(`${label}: manual findings 的 verification-result.md 缺少人工复测记录`);
@@ -1023,7 +1021,7 @@ module.exports = {
   hasFormalReproduction,
   gitTracks,
   gitCommitIsAncestor,
-  verdictIsPass,
+  verdictMatches,
   reportDecisions,
   hasRepairChange,
   extractSection,

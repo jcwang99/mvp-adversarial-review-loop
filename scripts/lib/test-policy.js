@@ -607,6 +607,15 @@ function commitChecks(project) {
   return {
     tree: once(ref => gitTree(project, ref)),
     inHistory: once(ref => gitCommitIsAncestor(project, ref)),
+    isCommit: once(ref => {
+      try {
+        return execFileSync("git", ["cat-file", "-t", ref], {
+          cwd: project, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+        }).trim() === "commit";
+      } catch {
+        return false;
+      }
+    }),
   };
 }
 
@@ -622,12 +631,13 @@ function safeIndexTree(project) {
   }
 }
 
-function validateTestedCommit(git, testedCommit, expectedTree, label, errors) {
+function validateTestedCommit(git, testedCommit, expectedTree, label, errors, failedAuditHead = null) {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(testedCommit)) {
     errors.push(label + " 必须记录完整的 tested_commit SHA");
     return;
   }
-  if (!git.inHistory(testedCommit)) {
+  const validCommit = testedCommit === failedAuditHead ? git.isCommit(testedCommit) : git.inHistory(testedCommit);
+  if (!validCommit) {
     errors.push(label + " tested_commit 无效或不在 HEAD 历史中");
   } else if (git.tree(testedCommit).toLowerCase() !== String(expectedTree).toLowerCase()) {
     errors.push(label + " tree hash 与 tested_commit 不一致");
@@ -806,10 +816,12 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
   // Once an audit starts, its preflight describes that revision. A later commit
   // must not prevent reporting a failed audit or invalidate an archived run.
   const started = state.final_audit_attempt === attempt && ["final_audit", "report"].includes(state.current_phase);
-  const expected = historical ? state.final_audit.attempts.find(item => item.attempt === attempt)?.full_evidence?.tested_commit
+  const audit = state.final_audit.attempts.find(item => item.attempt === attempt);
+  const expected = historical ? audit?.full_evidence?.tested_commit
     : started ? state.final_audit.started_head : gitHead(project);
   if (batch.tested_commit !== expected) errors.push(historical ? "历史聚合批测必须对应当时的审计提交" : `final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
-  validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `final audit attempt ${attempt}`, errors);
+  const failedAuditHead = started && audit?.status === "failed" ? state.final_audit.started_head : null;
+  validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `final audit attempt ${attempt}`, errors, failedAuditHead);
   const resultErrors = [];
   validateBatchResult(batch, paths, state, resultErrors);
   errors.push(...resultErrors.map(error => `final audit attempt ${attempt}: ${error}`));
@@ -834,7 +846,8 @@ function parseImplementationEvidence(project, filename, expectedTreeHash = null,
   errors.push(...validateQualityRun(project, qualityRun, baseline.policy, "GREEN quality evidence", expectedTreeHash));
   if (baseline.policy.tieringMode === "progressive") {
     if (!["normal", "high"].includes(evidence?.risk_assessment)) errors.push("progressive GREEN evidence 必须记录 risk_assessment=normal|high");
-    const requireFull = evidence?.risk_assessment === "high" || ["P0", "P1"].includes(finding?.severity);
+    const requireFull = finding?.reproduced_by === "main-agent" ||
+      evidence?.risk_assessment === "high" || ["P0", "P1"].includes(finding?.severity);
     if (run) errors.push(...validateFullRun(project, run, baseline.policy, "GREEN full evidence", expectedTreeHash));
     else if (requireFull) errors.push("P0/P1 或高风险 finding 必须提供 GREEN full_suite");
     else errors.push(...validateFastRun(project, fastRun, baseline.policy, "GREEN fast evidence", expectedTreeHash));
@@ -956,7 +969,8 @@ function validateVerificationEvidence(project, finding, config, filename, expect
     errors.push("提供 verification full evidence 时 regression.scope 必须为 full");
   }
 
-  let highRisk = evidence.risk_assessment === "high";
+  const mainVerification = finding.verified_by === "main-agent";
+  let highRisk = finding.reproduced_by === "main-agent" || mainVerification || evidence.risk_assessment === "high";
   if (finding.implementation_status === "fixed") {
     if (!finding.commit || finding.commit === "none") errors.push("fixed finding 缺少修复 commit，无法核对 GREEN tree");
     else {
@@ -971,7 +985,10 @@ function validateVerificationEvidence(project, finding, config, filename, expect
         }
         highRisk ||= impl.evidence?.risk_assessment === "high";
         if (baseline.policy.tieringMode === "progressive" && !impl.run) {
-          if (!["P2", "P3"].includes(finding.severity) || highRisk) errors.push("只有普通风险 P2/P3 可延后 GREEN full 至轮末");
+          // The verifier may be assigned after commit. Pre-commit risks are checked by parseImplementationEvidence.
+          if (!["P2", "P3"].includes(finding.severity) || (highRisk && !mainVerification)) {
+            errors.push("只有普通风险 P2/P3 可延后 GREEN full 至轮末");
+          }
           if (evidence.implementation_full_suite_status !== "not_run" || evidence.implementation_fast_suite_status !== "pass") {
             errors.push("延后 GREEN full 时必须记录 implementation_full_suite_status=not_run 和 implementation_fast_suite_status=pass");
           }

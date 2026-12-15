@@ -136,7 +136,7 @@
 - 记录精确命令/操作、环境、退出状态、观察结果和证据路径；主代理必须检查证据与 claim 相符，并在 `adjudication.md` 注明执行者和证据路径。不要求主代理重复每条常规命令，但证据必须与 claim 相符。
 - 文档契约错误等无法自动化的反例，在 `manual-steps.md` 记录原因、前提、精确操作和观察点。重放证据使用 `"command": "manual", "exit_status": null` 和该文件的路径与哈希，无需另造可执行测试。
 - P0/P1、权限/数据完整性/公开 API、高影响或证据异常项：主代理必须亲自检查证据，或在独立复现之外再委派第二个独立审查；实际复现仍应由未提出该候选的代理执行（除非触发 §2.3 末尾的主代理兜底并留痕）。
-- 没有未参与该 finding 的独立代理可用（所有可用代理都提交过相关候选，或没有代理可用）时，主代理经用户明确授权后才能亲自复现；用 `reviewctl authorize --action main-agent-reproduction --scope ID --decision authorized` 留痕，并在 `record-finding` 时加 `--reproduced-by main-agent`，在 `adjudication.md` 标为高风险，最终报告单独披露。有独立代理可用时不得使用兜底。
+- 没有未参与该 finding 的独立代理可用（所有可用代理都提交过相关候选，或没有代理可用）时，主代理经用户明确授权后才能亲自复现。用 `reviewctl authorize --action main-agent-reproduction --scope ID --decision authorized` 留痕，在 `record-finding` 时加 `--reproduced-by main-agent`，在 `adjudication.md` 标为高风险，最终报告单独披露。主代理复现的修复提交前须跑 full，验证阶段重跑 full，`already_fixed` 也不能用基线豁免验证。
 
 复现结果：
 
@@ -167,7 +167,7 @@
 
 每轮 adjudication 开始时，主代理读取 `findings.json`，找出所有 `decision=deferred` 且 ID 轮次小于 `current_round` 的 finding，逐条给出本轮结论。不能只在上一轮的 `disposition_plan` 里写“下一轮处理”就跳过。
 
-沿用原 ID 和证据目录，逐项运行以下命令。`continue` 保留原处置计划和授权记录。需要同时变更严重度等字段时，用完整的 `record-finding` 参数并附 `--deferred-review-action`、`--deferred-review-reason`。
+沿用原 ID 和证据目录，逐项运行以下命令。`continue` 保留原处置计划和授权记录。`include` 沿用原复现报告、复现人和当时的授权凭据，不传 `--reproduced-by`。新挑战用 `--challenge-result` 登记，跳过必须挑战须有当前有效授权。重新复现或变更严重度时，用完整的 `record-finding` 参数并附 `--deferred-review-action`、`--deferred-review-reason`，主代理新复现须核对当前授权。
 
 ```text
 reviewctl record-deferred-review --id R1-F001-PERF --action continue --reason "依赖仍未就绪"
@@ -225,6 +225,8 @@ reviewctl optimistic-record --id ID --candidate-commit SHA --test-status pass --
 
 候选预检在 `progressive` 模式下运行 fast，在 `default` 下运行 impacted，在 `full-everywhere` 下运行 full。先提交候选，在分配的 worktree 根目录和分支上用 `run-logged --candidate` 运行，质量检查另加 `--quality`。两份日志分别使用新路径，优先保存在候选 worktree 外，或放在该 worktree 中已被 Git 忽略的 `.review-evidence/` 下。运行前后须无暂存或未暂存改动、无额外未跟踪源码，分支和 HEAD 不变。预检中途切换分支、修改文件或移动 HEAD 时，保留失败日志，核对后另选路径重跑。
 
+候选预检前后、登记、提升和清理时，CLI 只读检查候选索引。即使 `git status` 为空，发现 `assume-unchanged` 或 `skip-worktree` 标记也会停止并保留现场。用 `git ls-files -v` 核对小写字母或 `S` 开头的条目，先保留本地改动。稀疏检出需保留这些标记时，改用完整检出的候选工作树。
+
 登记和提升时 CLI 核对实际仓库、worktree、分支、HEAD 和工作区。登记时还会核对两份日志中的 worktree、分支、完整提交 SHA、tree、命令和退出码，再归档到 `.review-evidence/optimistic/<finding>/attempt-<N>/`。旧日志缺少提交或 worktree 标记时须重新预检。归档中断可用同一份原始日志重试。重开会递增 `attempt` 并清空当前日志引用。查看预检结果时取当前记录的 `test_log` 和 `quality_log`。
 
 轮到该 finding 成为 `repair` 的 `active_finding` 时，若主 HEAD 已前进，先在新 HEAD 重放 focused 反例（手工项依原步骤）并复核风险。若反例已通过，按 §3.1 核实 `already_fixed`。风险升高时走正式修复。仍属普通风险且 RED 时运行以下命令。
@@ -265,16 +267,16 @@ reviewctl optimistic-promote --id ID
 - 独立检查 RED 和被修复的行为。P0/P1、高风险或复现 commit/tree/测试哈希无法核对时，在修复前 commit 的独立 worktree 重放。随后在修复后的 HEAD 运行反例和表中规定的回归。progressive 普通 P2/P3 有合规的 GREEN fast 时，验证代理运行 impacted。所需 GREEN 门禁失败或证据无效时交回修复或登记阻塞。相邻测试由主代理按 §5.3 批测。
 - 相邻测试的轮末登记、终审前聚合、失败恢复和正式测试替代按 §5.3 执行。
 - 验证代理不得强制清理或以任何方式覆盖用户改动；兜底流程必须记录原 HEAD 并验证恢复结果。
-- 若所有可用代理都已参与该 finding 的实现，先获得用户明确授权，用 `reviewctl authorize --action main-agent-verification --scope ID --decision authorized` 留痕，再由主代理执行验证；`record-verification` 加 `--verified-by main-agent`，在 `verification-result.md` 标注 `verified_by: main-agent`，在 `adjudication.md` 标为高风险，并在最终报告列明。
+- 若所有可用代理都已参与该 finding 的实现，先获得用户明确授权，用 `reviewctl authorize --action main-agent-verification --scope ID --decision authorized` 留痕，再由主代理执行验证。`record-verification` 加 `--verified-by main-agent`，在 `verification-result.md` 标注 `verified_by: main-agent`，在 `adjudication.md` 标为高风险，并在最终报告列明。主代理验证必须重跑 full，包括 `already_fixed`。提交后才确定由主代理验证时，保留提交前合规的 progressive fast 证据，无需补跑提交前 full。
 - 验证开始前对照 `baseline_head` 运行 `git status --short`；发现与被验 finding 相关的新外部改动时，记为 `inconclusive`，在 `blockers` 说明并列出冲突文件。不要使用 `blocked_by_user_changes`（该状态只用于 repair 无法提交）。
-**失败验证只登记一次。** 每次实际验证由主代理登记一次。`fail` 和 `inconclusive` 共用同一 finding 的两次失败预算。重复登记同一次结果应被拒绝，`verification_attempts` 保持原值。中断恢复先读 `status --json`，核对活动 finding、是否 `unresolved`、已登记结果、次数和本次报告，再按下表继续。
+**失败验证只登记一次。** 每次实际验证由主代理登记一次。`fail` 和 `inconclusive` 共用同一 finding 的两次失败预算。CLI 核对正文 `Final Verdict`，自动将失败或阻塞报告保存为 `verification-attempt-N.md`。补验写新的 `verification-result.md`，附本次实跑日志或阻塞详情。重复提交上次报告会被拒绝，`verification_attempts` 保持原值。中断恢复先读 `status --json`，核对活动 finding、是否 `unresolved`、已登记结果、次数和本次报告，再按下表继续。
 
 | 当前结果 | 主代理下一步 |
 |---|---|
 | `pending` | 查原验证会话和当次报告。已有完整结果就登记，仍在执行就续接该会话。若这是显式重开后的 `pending`，使用新一轮的实跑证据。 |
 | `pass` | 有其他待修项时 `advance --to repair --finding ID`，全部终结时 `advance --to round_decision`。 |
 | `fail` 且有预算、未标 unresolved | `advance --to repair` 重修当前项，再走正式验证。新回归有独立证据时可进 `adjudication`。 |
-| `inconclusive` 且 `verification_attempts < 2`、未标 unresolved | 若能补验，在 `verification` 执行 `advance --to verification`，为同一 finding 显式开启下一次验证。保存前次报告及日志，确认状态已回到 `pending` 后，重新委派独立验证代理，最多再委派一次。 |
+| `inconclusive` 且 `verification_attempts < 2`、未标 unresolved | 若能补验，在 `verification` 执行 `advance --to verification`，为同一 finding 显式开启下一次验证。保留前次日志，确认状态已回到 `pending` 后，重新委派独立验证代理，最多再委派一次。 |
 | 预算耗尽或此次阻塞无法继续 | 用 `mark-unresolved --id ID --reason TEXT` 登记未解决，再处理其他项。有新裁决依据时按 §2 处理。已标 unresolved 的项直接续接其他项。 |
 
 ## 5. round_decision
@@ -286,7 +288,7 @@ reviewctl optimistic-promote --id ID
 ### 5.2 决策
 
 1. 所有 accepted 项终结后 `advance --to round_decision`。CLI 结算轮次与预算，先查 `status --json` 的 `next_action`。
-2. `progressive` 每轮要求当前 HEAD 的 full 证据。已有有效 pass 就跳过登记。运行时、依赖、环境变量、外部服务、数据及长测条件均未变，且无新失败、flaky 或现场重跑要求时，先 `record-round-regression --reuse`。CLI 核对最近成功的 full（结构化基线、验证或轮末实跑）的 HEAD、产品工作区、baseline、证据及日志哈希。主代理核实 Git 之外的输入。
+2. `progressive` 每轮要求当前 HEAD 的 full 证据。已有有效 pass 就跳过登记。运行时、依赖、环境变量、外部服务、数据及长测条件均未变，且无新失败、flaky 或现场重跑要求时，先 `record-round-regression --reuse`。CLI 核对最近成功的 full（结构化基线、验证或轮末实跑）的 HEAD、产品工作区、baseline、证据及日志哈希。复用验证报告时，CLI 保存 `verification-full-<sha256>.md` 快照，允许下一轮重裁决后更新当前报告。保留原始日志，由主代理核实 Git 之外的输入。
    - 不能复用时，在干净的当前 HEAD 实跑一次 full。用独立日志和 JSON 登记 `record-round-regression --status pass|fail --evidence FILE`。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞回裁决。
 3. 按 §5.3 完成本轮相邻批测。相邻批测失败或阻塞会归档当前轮已通过的 full，清除复用资格。先解决阻塞、重测相邻计划，再补缺失的门禁。
 4. 选择下一步。
@@ -330,7 +332,7 @@ reviewctl optimistic-promote --id ID
 ### 6.2 第二阶段：定向复核
 
 - 第一阶段保存后，提供所有 accepted finding、未结的范围内 needs-evidence P0/P1、原始证据路径、修复测试路径和提交。
-- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。
+- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。仅在本次终审已登记 `failed` 后，终审前聚合批测可引用已脱离当前 HEAD 历史的 `started_head`。原提交必须存在且 tree 与批测记录一致，修复提交仍须在当前 HEAD 历史中。
 - 要求逐项复核修复有效性、回归、测试覆盖、遗留风险。
 - 在 `targeted-review.md` 的 `## Reviewctl Audit Evidence` 小节内写一个 JSON 代码块，顶层 `full_suite` 沿用轮末格式，包含 `tested_commit`。日志固定为本 attempt 的 `output-full-suite.log`。full 失败且发现新问题时记录 `fail`、实际非零退出码并转裁决；收敛要求最近一次终审 full 通过。
 - `blind-scan.md` 和 `targeted-review.md` 各在正文单独写一行 `review_status: complete`，缺口未补齐时按实际填 `partial` 或 `blocked`。两阶段均完成后运行 `reviewctl record-audit --attempt K --status complete --new-issues N --auditor NAME` 记录结果；审计代理身份写入 state 和 `blind-scan.md`。审计无法完成时可用 `--status failed` 记录（不要求两份报告），随后从 `final_audit` 进入 `report` 并 `finalize --status incomplete`；已记录的 attempt 不能覆盖。登记后按 CLI 提示显式运行 `advance --to report`（失败或无新问题）或 `advance --to adjudication`（完成且有新问题）。

@@ -10,7 +10,7 @@ const {
   isReproductionTestFile,
   isAdjacentTestFile,
   isFormalTestFile,
-  verdictIsPass,
+  verdictMatches,
 } = require("./lib/validate");
 const { convergenceReasons } = require("./lib/state");
 
@@ -638,6 +638,7 @@ test("FUNC-002 preserves the repair limit through re-adjudication", () => {
     }
     run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
     run(project, ["advance", "--to", "verification"]);
+    if (attempt) write(project, `${evidence}/verification-result.md`, "# Manual verification after second repair\n**Final Verdict**: fail\n");
     run(project, ["record-verification", "--id", id, "--status", "fail"]);
     run(project, ["record-verification", "--id", id, "--status", "fail"], { expectFail: true });
   }
@@ -664,10 +665,16 @@ test("an inconclusive verification can be reassigned once without another repair
   run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
   run(project, ["advance", "--to", "verification"]);
   const check = ["record-verification", "--id", id, "--status", "inconclusive"];
+  const wrong = run(project, ["record-verification", "--id", id, "--status", "fail"], { expectFail: true });
+  assert.match(String(wrong.stderr), /Final Verdict/);
   run(project, check);
   run(project, check, { expectFail: true });
   run(project, ["advance", "--to", "verification"]);
+  assert.match(String(run(project, check, { expectFail: true }).stderr), /上次验证/);
+  assert.equal(JSON.parse(run(project, ["status", "--json"])).findings[0].verification_attempts, 1);
+  write(project, `${evidence}/verification-result.md`, "# Manual verification after retry\n**Final Verdict**: blocked\n");
   run(project, check);
+  assert.match(fs.readFileSync(path.join(project, evidence, "verification-attempt-1.md"), "utf8"), /inconclusive/);
   run(project, ["advance", "--to", "verification"], { expectFail: true });
   run(project, ["mark-unresolved", "--id", id, "--reason", "environment unavailable"]);
   run(project, ["advance", "--to", "round_decision"]);
@@ -688,6 +695,7 @@ test("FUNC-002 skips exhausted findings when selecting the next repair", () => {
     }
     run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
     run(project, ["advance", "--to", "verification"]);
+    if (attempt) write(project, `${evidence}/verification-result.md`, "# Manual verification after second repair\n**Final Verdict**: fail\n");
     run(project, ["record-verification", "--id", id, "--status", "fail"]);
   }
   run(project, ["advance", "--to", "adjudication"]);
@@ -1609,8 +1617,16 @@ test("progressive round reuse accepts a verified finding's independent full run"
   run(project, ["advance", "--to", "round_decision"]);
   run(project, ["record-round-regression", "--reuse"]);
   const state = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8"));
-  assert.equal(state.rounds[0].regression_gate.reused_from, id);
+  const gate = state.rounds[0].regression_gate;
+  assert.equal(gate.reused_from, id);
   run(project, ["advance", "--to", "review"]);
+  addRoundHandoffs(project, 2);
+  run(project, ["advance", "--to", "adjudication"]);
+  run(project, ["record-finding", "--id", id, "--role", "FUNC", "--original-id", "FUNC-001", "--severity", "P2",
+    "--decision", "accepted", "--reproduced", "true", "--reproduction-status", "reproduced", "--change-origin", "pre-existing"]);
+  write(project, evidence + "/verification-result.md", "# New verification in progress\n");
+  run(project, ["validate"]);
+  assert.equal(testPolicy.sha256File(path.join(project, gate.evidence_file)), gate.evidence_sha256);
 });
 
 test("progressive round reuse binds the original baseline run and refuses changed inputs", () => {
@@ -2251,13 +2267,13 @@ test("repair commits must be reachable from HEAD", () => {
 });
 
 test("verdict parsing requires an exact final pass", () => {
-  assert.equal(verdictIsPass("**Final Verdict**: pass\n"), true);
-  assert.equal(verdictIsPass("## Verdict\npass\n"), true);
-  assert.equal(verdictIsPass("**Final Verdict**: pass with caveats\n"), false);
-  assert.equal(verdictIsPass("**Final Verdict**: passable\n"), false);
-  assert.equal(verdictIsPass("**Final Verdict**: fail\n"), false);
+  assert.equal(verdictMatches("**Final Verdict**: pass\n"), true);
+  assert.equal(verdictMatches("## Verdict\npass\n"), true);
+  assert.equal(verdictMatches("**Final Verdict**: pass with caveats\n"), false);
+  assert.equal(verdictMatches("**Final Verdict**: passable\n"), false);
+  assert.equal(verdictMatches("**Final Verdict**: fail\n"), false);
   assert.equal(
-    verdictIsPass("**Final Verdict**: pass\n\n**Final Verdict**: fail\n"),
+    verdictMatches("**Final Verdict**: pass\n\n**Final Verdict**: fail\n"),
     false
   );
 });
@@ -2576,6 +2592,44 @@ test("a failed final audit can report INCOMPLETE", () => {
     fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8")
   );
   assert.equal(state.overall_status, "incomplete");
+});
+
+test("a failed final audit keeps its preflight after amend but still requires the repair in history", () => {
+  const project = makeProject();
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  init(project);
+  const id = "R1-F001-FUNC";
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_audit" });
+  run(project, ["advance", "--to", "repair"]);
+  write(project, evidence + "/implementation-result.md", "## RED\nreproduced\n## GREEN\nfixed\n");
+  write(project, "src/fix.js", "module.exports = 1;\n");
+  write(project, "tests/fix.test.js", "// R1-F001-FUNC\n");
+  git("add", "src/fix.js", "tests/fix.test.js");
+  git("commit", "-qm", "fix(review): " + id);
+  const fix = git("rev-parse", "HEAD");
+  run(project, ["record-implementation", "--id", id, "--status", "fixed", "--commit", fix, "--test", "tests/fix.test.js"]);
+  run(project, ["advance", "--to", "verification"]);
+  write(project, evidence + "/verification-result.md", "**Final Verdict**: pass\n");
+  const paths = ["normal", "edge"].map(kind => `tests/review/verifications/r1_f001_audit_adjacent_${kind}.test.js`);
+  for (const file of paths) write(project, file, "// adjacent\n");
+  run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-test", paths[0], "--adjacent-test", paths[1]]);
+  run(project, ["advance", "--to", "round_decision"]);
+  startAdjudication(project, 2);
+  write(project, "README.md", "release notes\n");
+  git("commit", "-qm", "release notes", "--", "README.md");
+  run(project, ["advance", "--to", "round_decision"]);
+  run(project, ["advance", "--to", "final_audit"]);
+  git("commit", "--amend", "-qm", "corrected release notes");
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /final audit attempt 1.*HEAD/);
+  run(project, ["record-audit", "--attempt", "1", "--status", "failed", "--new-issues", "0", "--auditor", "audit"]);
+  run(project, ["advance", "--to", "report"]);
+  run(project, ["validate"]);
+  run(project, ["finalize", "--status", "converged"], { expectFail: true });
+  run(project, ["finalize", "--status", "incomplete"]);
+
+  const squashed = git("commit-tree", "HEAD^{tree}", "-p", fix + "^", "-m", "squash repair and checkpoint");
+  git("checkout", "-q", "--detach", squashed);
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /commit 不在当前 HEAD 历史中/);
 });
 
 test("re-entered final audit requires its own recorded result", () => {

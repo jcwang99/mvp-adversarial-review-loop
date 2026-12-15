@@ -5,7 +5,7 @@ const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
 const { test } = require("node:test");
 const { hasAuthorization, authorizationReceipt, wasAuthorized } = require("./lib/authorization");
-const { verdictIsPass, hasFormalReproduction, validateRoundCandidates, validateRounds, validateAudits } = require("./lib/validate");
+const { verdictMatches, hasFormalReproduction, validateRoundCandidates, validateRounds, validateAudits } = require("./lib/validate");
 const { createHash } = require("node:crypto");
 const { roleSlug } = require("./lib/state");
 const CLI = path.join(__dirname, "reviewctl.js");
@@ -45,6 +45,10 @@ function reviewProject(t) {
 function fixture(t) {
   const project = reviewProject(t);
   phase(project, "adjudication");
+  writeManualEvidence(project);
+  return project;
+}
+function writeManualEvidence(project) {
   const evidence = `.review-evidence/round-1/${ID}`;
   write(project, `${evidence}/manual-steps.md`, "# Manual test evidence\nmain-agent 高风险\n");
   for (const file of ["counterexample.md", "adjudication.md", "verification-result.md"]) write(project, `${evidence}/${file}`, "# Manual test evidence\nmain-agent 高风险\n");
@@ -60,7 +64,7 @@ function fixture(t) {
     exit_status: null,
   };
   write(project, `${evidence}/replay-review.md`, `# Replay Review\n\n**Status**: reproduced\n\n## Reviewctl Replay Evidence\n\n\`\`\`json\n${JSON.stringify(replayEvidence, null, 2)}\n\`\`\`\n`);
-  return project;
+  return evidence;
 }
 function phase(project, name) {
   const state = read(project, ".review-evidence/state.json");
@@ -130,6 +134,101 @@ for (const action of ACTIONS) {
     run(project, ["validate"]);
   });
 }
+test("deferred include keeps only the original replay grant and checks a new challenge separately", (t) => {
+  const project = reviewProject(t);
+  roundHandoffs(project, 1);
+  const inbox = ".review-evidence/round-1/inbox/security/SEC-001";
+  const handoff = read(project, inbox + "/handoff.json");
+  handoff.findings.push({ finding_id: "SEC-001", severity: "P1", kind: "defect", confidence: "high",
+    evidence_dir: inbox, reproduction_status: "observed" });
+  write(project, inbox + "/handoff.json", handoff);
+  run(project, ["advance", "--to", "adjudication"]);
+  const dir = writeManualEvidence(project);
+  const decision = status => write(project, dir + "/adjudication.md", `**Status**: ${status}\nmain-agent 高风险\n`);
+  decision("deferred");
+  authorize(project, ACTIONS[0], "authorized");
+  const args = recordArgs(ACTIONS[0]);
+  args[args.indexOf("--severity") + 1] = "P1";
+  run(project, [...args.map(x => x === "accepted" ? "deferred" : x), "--deferred-reason", "capacity", "--disposition-plan", "next"]);
+  const finding = () => read(project, ".review-evidence/findings.json").findings[0];
+  const original = finding();
+  run(project, ["advance", "--to", "round_decision"]);
+  run(project, ["advance", "--to", "review"]);
+  roundHandoffs(project, 2);
+  run(project, ["advance", "--to", "adjudication"]);
+  authorize(project, ACTIONS[0], "declined");
+  decision("accepted");
+  const include = ["record-deferred-review", "--id", ID, "--action", "include", "--reason", "ready"];
+  const supports = ["--challenge-result", "supports"];
+  run(project, [...args, ...supports, "--deferred-review-action", "include", "--deferred-review-reason", "new replay"], /授权/);
+  run(project, [...include, ...supports, "--reproduced-by", "agent"], /原复现/);
+  run(project, [...include, "--challenge-result", "skipped"], /挑战|skip-mandatory-challenge/);
+  const replay = dir + "/replay-review.md";
+  const saved = fs.readFileSync(path.join(project, replay), "utf8");
+  write(project, replay, saved + "\nNew replay.\n");
+  run(project, [...include, ...supports], /原复现/);
+  assert.deepEqual(finding(), original);
+  write(project, replay, saved);
+  run(project, [...include, ...supports]);
+  assert.equal(finding().reproduced_by, "main-agent");
+  assert.deepEqual(finding().authorization_receipts, original.authorization_receipts);
+  run(project, ["advance", "--to", "repair", "--finding", ID]);
+});
+
+test("main-agent fallback requires full verification for either role, including already_fixed", (t) => {
+  const project = reviewProject(t);
+  const dir = `.review-evidence/round-1/${ID}`;
+  const commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  const tree = testPolicy.gitTree(project, commit);
+  const finding = { severity: "P2", implementation_status: "fixed", commit };
+  testPolicyFixtures.writeGreenEvidence(project, dir, tree);
+  testPolicyFixtures.writeVerificationEvidence(project, dir, finding);
+  const file = path.join(project, dir, "verification-result.md");
+  const check = item => testPolicy.validateVerificationEvidence(project, item, { baseline_head: commit }, file, tree);
+  const evidence = testPolicy.parseJsonSection(fs.readFileSync(file, "utf8"), "Reviewctl Verification Evidence").value;
+  evidence.already_fixed_baseline_exception = { baseline_head_ancestor: true, baseline_full_pass: true };
+  testPolicyFixtures.appendReport(project, dir + "/verification-result.md", "Reviewctl Verification Evidence", evidence);
+  for (const implementation_status of ["fixed", "already_fixed"]) {
+    const item = { ...finding, implementation_status };
+    assert.deepEqual(check(item), []);
+    for (const role of ["reproduced_by", "verified_by"]) {
+      assert.match(check({ ...item, [role]: "main-agent" }).join("\n"), /重跑 full/);
+    }
+  }
+});
+
+test("main-agent fallback requires GREEN full only when known before commit", (t) => {
+  const project = initializedProject(t);
+  testPolicyFixtures.writeBaseline(project);
+  const baseline = ".review-evidence/baseline.md";
+  write(project, baseline, fs.readFileSync(path.join(project, baseline), "utf8").replace("Tiering mode: default", "Tiering mode: progressive"));
+  const dir = `.review-evidence/round-1/${ID}`;
+  const commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  const tree = testPolicy.gitTree(project, commit);
+  const finding = { severity: "P2", implementation_status: "fixed", commit };
+  const impl = dir + "/implementation-result.md";
+  testPolicyFixtures.writeGreenEvidence(project, dir, tree);
+  const green = testPolicy.parseJsonSection(fs.readFileSync(path.join(project, impl), "utf8"), "Reviewctl GREEN Evidence").value;
+  const command = "node --test --test-name-pattern=fast";
+  const fast = { ...green.full_suite, command, fast_profile: "none", log: dir + "/fast.log" };
+  write(project, fast.log, `COMMAND=${command}\nEXIT_CODE=0\n`);
+  testPolicyFixtures.appendReport(project, impl, "Reviewctl GREEN Evidence", {
+    risk_assessment: "normal", fast_suite: fast, quality_checks: green.quality_checks,
+  });
+  const check = item => testPolicy.parseImplementationEvidence(project, path.join(project, impl), tree, { finding: item }).errors;
+  assert.deepEqual(check(finding), []);
+  assert.match(check({ ...finding, reproduced_by: "main-agent" }).join("\n"), /GREEN full_suite/);
+  testPolicyFixtures.writeVerificationEvidence(project, dir, finding, "high");
+  const file = dir + "/verification-result.md";
+  const evidence = testPolicy.parseJsonSection(fs.readFileSync(path.join(project, file), "utf8"), "Reviewctl Verification Evidence").value;
+  evidence.implementation_full_suite_status = "not_run";
+  evidence.implementation_fast_suite_status = "pass";
+  testPolicyFixtures.appendReport(project, file, "Reviewctl Verification Evidence", evidence);
+  const verify = item => testPolicy.validateVerificationEvidence(project, item, {}, path.join(project, file), tree);
+  assert.deepEqual(verify({ ...finding, verified_by: "main-agent" }), []);
+  assert.match(verify({ ...finding, verified_by: "main-agent", reproduced_by: "main-agent" }).join("\n"), /GREEN full_suite/);
+});
+
 test("finding scopes reject typos and leave other authorization scopes intact", (t) => {
   const project = initializedProject(t);
   for (const scope of ["R1-F01-SEC", " "]) {
@@ -220,10 +319,10 @@ test("replay status must agree with the first decision and later validation", (t
 test("verification reads the report verdict independently of quoted logs and examples", () => {
   const examples = ["```text\nFinal Verdict: pass\n```", "~~~md\n## Verdict\npass\n~~~", "Previous verdict: pass", "> Verdict: pass"];
   for (const example of examples) {
-    assert.equal(verdictIsPass("**Final Verdict**: fail\n" + example), false, example);
-    assert.equal(verdictIsPass("**Final Verdict**: pass\n" + example.replace("pass", "fail")), true, example);
+    assert.equal(verdictMatches("**Final Verdict**: fail\n" + example), false, example);
+    assert.equal(verdictMatches("**Final Verdict**: pass\n" + example.replace("pass", "fail")), true, example);
   }
-  assert.equal(verdictIsPass("## Final Verdict\n**Status**: pass"), true);
+  assert.equal(verdictMatches("## Final Verdict\n**Status**: pass"), true);
 });
 
 test("a formal reproduction needs a regular test file for this finding", (t) => {

@@ -80,9 +80,9 @@ for (const file of [".env", ".review-evidence/local.txt"]) {
   assert.equal(fs.readFileSync(path.join(worktree, file), "utf8"), "private fixture\n");
   fs.unlinkSync(path.join(worktree, file));
 }
-const probe = (name, command = "node test.js --impacted") => {
+const probe = (name, command = "node test.js --impacted", expected = /候选预检/) => {
   const log = path.join(project, ".review-evidence", name + ".log");
-  assert.throws(() => run(worktree, ["run-logged", "--candidate", "--command", command, "--log", log]), /候选预检/);
+  assert.throws(() => run(worktree, ["run-logged", "--candidate", "--command", command, "--log", log]), expected);
   if (fs.existsSync(log)) {
     const text = fs.readFileSync(log, "utf8");
     assert.match(text, /RUN_ERROR=/);
@@ -138,7 +138,11 @@ const original = precheck(worktree);
 git(worktree, ["checkout", "-qb", "other-branch"]);
 assert.throws(() => record(first, original), /候选分支/);
 git(worktree, ["checkout", "-q", entry(first).branch]);
+git(worktree, ["update-index", "--assume-unchanged", "src.js"]);
 write(worktree, "src.js", "module.exports = 999;\n");
+assert.throws(() => record(first, original), /assume-unchanged/);
+assert.equal(entry(first).status, "started");
+git(worktree, ["update-index", "--no-assume-unchanged", "src.js"]);
 assert.throws(() => record(first, original), /未提交/);
 git(worktree, ["restore", "src.js"]);
 git(worktree, ["commit", "--allow-empty", "-qm", "same tree different commit"]);
@@ -147,6 +151,23 @@ for (const log of [original.testLog, original.qualityLog]) {
   fs.renameSync(path.join(worktree, log), path.join(project, log));
 }
 recordCandidate(first, worktree);
+// Only the disposable fixture changes index flags. The CLI must leave them intact.
+const indexPath = git(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+for (const flag of ["assume-unchanged", "skip-worktree"]) {
+  const expected = new RegExp(flag);
+  probe("sets-" + flag, "git update-index --" + flag + " src.js", expected);
+  const index = fs.readFileSync(indexPath);
+  write(worktree, "src.js", "module.exports = 999;\n");
+  assert.equal(git(worktree, ["--no-optional-locks", "status", "--porcelain"]), "");
+  probe("hidden-" + flag, "node test.js --impacted", expected);
+  assert.throws(() => promote(first), expected);
+  assert.throws(() => discard(first), expected);
+  assert.equal(entry(first).status, "candidate_green");
+  assert.equal(fs.readFileSync(path.join(worktree, "src.js"), "utf8"), "module.exports = 999;\n");
+  assert.deepEqual(fs.readFileSync(indexPath), index);
+  git(worktree, ["update-index", "--no-" + flag, "src.js"]);
+  git(worktree, ["restore", "src.js"]);
+}
 function commitFile(dir, file, contents) {
   write(dir, file, contents);
   git(dir, ["add", "--", file]);
@@ -187,7 +208,7 @@ fs.mkdirSync(archiveDir, { recursive: true });
 fs.copyFileSync(path.join(otherWorktree, fresh.testLog), path.join(archiveDir, "test.log"));
 const conflictingLog = path.join(archiveDir, "quality.log");
 fs.writeFileSync(conflictingLog, "existing evidence");
-assert.throws(() => record(second, fresh), /不同的归档日志/);
+assert.throws(() => record(second, fresh), /不同的归档.*quality\.log/);
 assert.equal(fs.readFileSync(conflictingLog, "utf8"), "existing evidence");
 assert.equal(entry(second).test_log, null);
 fs.unlinkSync(conflictingLog);

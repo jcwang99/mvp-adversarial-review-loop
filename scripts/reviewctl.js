@@ -57,7 +57,7 @@ const {
   convergenceReasons,
 } = require("./lib/state");
 const { writeViews } = require("./lib/render");
-const { hasAuthorization, authorizationReceipt, isFindingAction } = require("./lib/authorization");
+const { hasAuthorization, authorizationReceipt, isFindingAction, wasAuthorized } = require("./lib/authorization");
 const { gitFileMatchesHead, captureStagedBaseline, clearStagedBaseline } = require("./lib/staged-baseline");
 const {
   validateProject,
@@ -74,7 +74,7 @@ const {
   gitCommitIsAncestor,
   gitNameOnlyPaths,
   inside,
-  verdictIsPass,
+  verdictMatches,
   extractSection,
 } = require("./lib/validate");
 
@@ -449,6 +449,19 @@ function archiveAdjacentBatch(project, report, previous) {
   fs.copyFileSync(report, path.join(dir, `adjacent-batch-attempt-${sequence}.md`), fs.constants.COPYFILE_EXCL);
 }
 
+// A retry after interruption may finish an identical archive, never replace it.
+function archiveEvidence(project, source, destination) {
+  try {
+    fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    if (!fs.lstatSync(destination).isFile() || testPolicy.sha256File(source) !== testPolicy.sha256File(destination)) {
+      fail(`已有不同的归档证据：${destination}`);
+    }
+  }
+  return path.relative(project, destination).replace(/\\/g, "/");
+}
+
 // A pointer to the last recorded full run. Keep the original evidence and log in place.
 function rememberFullRun(project, state, source, evidenceFile, run) {
   state.last_full_run = {
@@ -547,6 +560,11 @@ function commandRecordRoundRegression(flags) {
   testPolicy.validateRoundRegression(project, { ...round, regression_gate: gate }, checkErrors, { baseline: policy });
   if (checkErrors.length) fail(checkErrors.join("; "));
 
+  if (reuse && FINDING_ID.test(receipt.source)) {
+    // Re-adjudication can replace a live verification report in a later round.
+    gate.evidence_file = archiveEvidence(project, inputPath,
+      path.join(path.dirname(inputPath), `verification-full-${gate.evidence_sha256}.md`));
+  }
   retireRegressionGate(round);
   round.regression_gate = gate;
   if (!reuse && status === "pass") rememberFullRun(project, state, `round-${round.round}`, inputRelative, run);
@@ -646,6 +664,9 @@ function commandRecordDeferredReview(flags) {
     return;
   }
   const include = action === "include";
+  if (include && flags["reproduced-by"] !== undefined) {
+    fail("include 沿用原复现及其授权凭据，新复现请使用 record-finding");
+  }
   commandRecordFinding({
     project, id, role: finding.role, severity: finding.severity, source: finding.source,
     "original-id": finding.original_ids, "audit-attempt": finding.audit_attempt ?? undefined,
@@ -655,7 +676,7 @@ function commandRecordDeferredReview(flags) {
     "challenge-required": String(finding.challenge_required === true),
     "challenge-result": flags["challenge-result"] ?? (finding.challenge_result === "none" ? undefined : finding.challenge_result),
     "reproduced-by": flags["reproduced-by"] ?? finding.reproduced_by,
-  });
+  }, { reuseDeferredReplay: include });
 }
 
 function recordReview(finding, round, action, reason) {
@@ -666,7 +687,7 @@ function recordReview(finding, round, action, reason) {
   finding.updated_at = finding.deferred_reviewed_at;
 }
 
-function commandRecordFinding(flags) {
+function commandRecordFinding(flags, { reuseDeferredReplay = false } = {}) {
   const project = projectRoot(flags);
   const { config, state, data } = loadAll(project);
   if (state.current_phase !== "adjudication") fail("record-finding 只能在 adjudication 阶段使用");
@@ -778,8 +799,17 @@ function commandRecordFinding(flags) {
   if (!["agent", "main-agent"].includes(reproducedBy)) {
     fail("reproduced-by 必须是 agent 或 main-agent");
   }
-  if (reproducedBy === "main-agent" && !hasAuthorization(state, "main-agent-reproduction", id)) {
-    fail("主代理复现前必须先用 reviewctl authorize 记录该 finding 的用户授权");
+  const replayAction = "main-agent-reproduction";
+  let replayReceipt;
+  if (reproducedBy === "main-agent") {
+    if (reuseDeferredReplay) {
+      const receipts = existingFinding.authorization_receipts;
+      if (!wasAuthorized(state, replayAction, id, receipts)) fail("原复现缺少有效的主代理授权凭据");
+      replayReceipt = receipts[replayAction];
+    } else {
+      replayReceipt = authorizationReceipt(state, replayAction, id);
+      if (!replayReceipt) fail("主代理复现前必须先用 reviewctl authorize 记录该 finding 的用户授权");
+    }
   }
   if (
     challengeRequired &&
@@ -836,6 +866,10 @@ function commandRecordFinding(flags) {
     const errors = [];
     validateReplayEvidence(project, evidenceDir, id, errors, reproductionStatus);
     if (errors.length) fail(errors.join("; "));
+  }
+  const replayFile = path.join(evidenceDir, "replay-review.md");
+  if (reuseDeferredReplay && existingFinding.deferred_replay_sha256 !== testPolicy.sha256File(replayFile)) {
+    fail("include 只能沿用原复现，缺少原始哈希或报告已变更，请使用 record-finding");
   }
   let finding = existingFinding;
   const isNew = !finding;
@@ -898,8 +932,9 @@ function commandRecordFinding(flags) {
     challenge_required: challengeRequired,
     challenge_result: challengeResult,
     reproduced_by: reproducedBy,
+    deferred_replay_sha256: decision === "deferred" ? testPolicy.sha256File(replayFile) : undefined,
     authorization_receipts: {
-      ...(reproducedBy === "main-agent" ? { "main-agent-reproduction": authorizationReceipt(state, "main-agent-reproduction", id) } : {}),
+      ...(replayReceipt ? { [replayAction]: replayReceipt } : {}),
       ...(challengeResult === "skipped" ? { "skip-mandatory-challenge": authorizationReceipt(state, "skip-mandatory-challenge", id) } : {}),
     },
     change_origin: changeOrigin,
@@ -931,7 +966,15 @@ function gitOutput(project, args) {
 }
 
 function gitStatusClean(project, { log, archives } = {}) {
-  const args = ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
+  // status can miss local edits. ls-files -v uses lowercase for assume-unchanged
+  // and S/s for skip-worktree. Scan the index once without changing either flag.
+  const files = execFileSync("git", ["--no-optional-locks", "ls-files", "-v", "-z"], {
+    cwd: project, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+  });
+  const hidden = /(?:^|\0)[a-zS] ([^\0]+)/.exec(files);
+  if (hidden) fail(`候选 worktree 存在 assume-unchanged 或 skip-worktree 标记，无法确认文件内容，请保留现场并核对 ${JSON.stringify(hidden[1])}`);
+
+  const args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
   if (archives) args.push("--ignored=traditional");
   const status = execFileSync("git", args, { cwd: project, encoding: "utf8" });
   return status.split("\0").every(line => {
@@ -1104,14 +1147,7 @@ function commandOptimisticRecord(flags) {
   const copiedLogs = logs.map(([name, log]) => {
     const source = path.resolve(entry.worktree, log);
     const destination = path.join(optimisticEvidenceDir, name);
-    try {
-      fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      // A retry can finish a partial archive using the same precheck results.
-      if (testPolicy.sha256File(source) !== testPolicy.sha256File(destination)) fail(`本次候选已有不同的归档日志：${destination}`);
-    }
-    return path.relative(project, destination).replace(/\\/g, "/");
+    return archiveEvidence(project, source, destination);
   });
   entry.candidate_commit = candidate;
   entry.candidate_tree = candidateTree;
@@ -1330,8 +1366,14 @@ function commandRecordVerification(flags) {
   if (finding.verification !== "pending") fail(`${id}: 本次验证已登记为 ${finding.verification}`);
   if (isTerminal(finding)) fail(`${id}: 已终结，需先重新裁决`);
   const evidenceDir = path.resolve(project, finding.evidence_dir);
-  if (status !== "blocked_by_user_changes" && !fs.existsSync(path.join(evidenceDir, "verification-result.md"))) {
-    fail(`${id}: 缺少 verification-result.md`);
+  const reportPath = path.join(evidenceDir, "verification-result.md");
+  if (status !== "blocked_by_user_changes") {
+    if (!fs.existsSync(reportPath)) fail(`${id}: 缺少 verification-result.md`);
+    const report = readText(reportPath);
+    if (!verdictMatches(report, status)) fail(`${id}: verification-result.md 的 Final Verdict 必须是 ${status}`);
+    if (finding.manual === true && !/manual|人工复测/i.test(report)) {
+      fail(`${id}: manual finding 的 verification-result.md 必须记录人工复测`);
+    }
   }
   const adjacentTests = (flags["adjacent-test"] || []).map((file) => String(file).replace(/\\/g, "/"));
   const layout = testPolicy.readLayout(project);
@@ -1351,12 +1393,6 @@ function commandRecordVerification(flags) {
     if (finding.manual !== true && (!finding.test_files || finding.test_files.length === 0)) {
       fail(`${id}: pass 前必须有测试文件（manual finding 除外）`);
     }
-    if (!verdictIsPass(readText(path.join(evidenceDir, "verification-result.md")))) {
-      fail(`${id}: verification-result.md 的 Final Verdict 必须是 pass`);
-    }
-    if (finding.manual === true && !/manual|人工复测/i.test(readText(path.join(evidenceDir, "verification-result.md")))) {
-      fail(`${id}: manual finding 的 verification-result.md 必须记录人工复测`);
-    }
     if (adjacentTests.length < 2 && !adjacentReason) {
       fail(`${id}: pass 前必须有至少 2 个相邻测试，或用 --adjacent-reason 说明无法生成的理由`);
     }
@@ -1375,9 +1411,9 @@ function commandRecordVerification(flags) {
     ])]);
     const verificationErrors = testPolicy.validateVerificationEvidence(
       project,
-      finding,
+      { ...finding, verified_by: verifiedBy },
       config,
-      path.join(evidenceDir, "verification-result.md"),
+      reportPath,
       testPolicy.gitTree(project, "HEAD"), { baseline }
     );
     if (verificationErrors.length) fail(verificationErrors.join("; "));
@@ -1408,7 +1444,13 @@ function commandRecordVerification(flags) {
     }
     finding.verified_at = null;
   } else {
-    finding.verification_attempts = (finding.verification_attempts || 0) + 1;
+    const attempt = (finding.verification_attempts || 0) + 1;
+    const archive = n => path.join(evidenceDir, `verification-attempt-${n}.md`);
+    if (attempt > 1 && testPolicy.sha256File(archive(attempt - 1)) === testPolicy.sha256File(reportPath)) {
+      fail(`${id}: 报告与上次验证相同，请记录本次实跑日志或新的阻塞情况`);
+    }
+    archiveEvidence(project, reportPath, archive(attempt));
+    finding.verification_attempts = attempt;
     finding.verified_at = null;
     const unresolvedReason = stringFlag(flags, "unresolved-reason", { fallback: null });
     finding.unresolved = Boolean(unresolvedReason);
@@ -2243,7 +2285,7 @@ function usage() {
   run-logged --log PATH --command CMD [--shell SHELL] [--quality] [--candidate] [--project DIR]
   new-inbox --round N --role SEC --temp-id SEC-001
   record-finding --id R1-F001-SEC --role SEC --original-id SEC-001 --severity P1 --decision accepted --reproduced true --reproduction-status reproduced --change-origin pre-existing --challenge-result supports [--reproduced-by agent|main-agent]
-  record-deferred-review --id ID --action include|continue|reject --reason TEXT [--challenge-result RESULT] [--reproduced-by ROLE]
+  record-deferred-review --id ID --action include|continue|reject --reason TEXT [--challenge-result RESULT] [--reproduced-by ROLE 仅 reject]
   record-implementation --id ID --status fixed --commit SHA --test PATH
   optimistic-start --id ID --worktree PATH --risk-assessment normal
   optimistic-record --id ID --candidate-commit SHA --test-status pass --quality-status pass --test-log PATH --quality-log PATH
