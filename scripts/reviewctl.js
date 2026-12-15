@@ -5,7 +5,7 @@ const path = require("node:path");
 const readline = require("node:readline/promises");
 const { execFileSync, spawnSync } = require("node:child_process");
 const testPolicy = require("./lib/test-policy");
-const { DEFAULT_ROOT, checkLayout, checkAdjacentFiles, hiddenIndexPath, projectClean, isReviewArtifact } = require("./lib/test-layout");
+const { DEFAULT_ROOT, checkLayout, checkAdjacentFiles, checkIndex, projectClean, isReviewArtifact } = require("./lib/test-layout");
 
 const {
   EVIDENCE,
@@ -966,9 +966,7 @@ function gitOutput(project, args) {
 }
 
 function gitStatusClean(project, { log, archives } = {}) {
-  const hidden = hiddenIndexPath(project);
-  if (hidden) fail(`候选 worktree 存在 assume-unchanged 或 skip-worktree 标记，无法确认文件内容，请保留现场并核对 ${JSON.stringify(hidden)}`);
-
+  checkIndex(project, [], Boolean(archives));
   const args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
   if (archives) args.push("--ignored=traditional");
   const status = execFileSync("git", args, { cwd: project, encoding: "utf8" });
@@ -1250,6 +1248,7 @@ function commandRecordImplementation(flags) {
   if (!finding) fail(`finding 不存在：${id}`);
   if (finding.decision !== "accepted") fail(`${id} 不是 accepted`);
   if (state.active_finding !== id) fail(`active_finding 是 ${state.active_finding}，不是 ${id}`);
+  if (isTerminal(finding)) fail(`${id}: 已终结，需先重新裁决`);
   assertRepairBudget(finding);
   const status = stringFlag(flags, "status", { required: true });
   if (!["fixed", "already_fixed", "prepared", "blocked", "cannot_fix"].includes(status)) {
@@ -1299,12 +1298,13 @@ function commandRecordImplementation(flags) {
     if (!commitExists(project, commit)) fail(`commit 不存在：${commit}`);
     if (!gitCommitIsAncestor(project, commit)) fail(`already_fixed 的 commit 不在当前 HEAD 历史中：${commit}`);
   }
+  finding.implementation_status = status;
   if (status === "fixed") {
     if (!/^[0-9a-f]{7,40}$/i.test(commit)) fail("fixed 必须提供合法 --commit");
     if (!commitExists(project, commit)) fail(`commit 不存在：${commit}`);
     if (!gitCommitIsAncestor(project, commit)) fail(`fixed 的 commit 不在当前 HEAD 历史中：${commit}`);
     const changed = gitNameOnlyPaths(project, [
-      "show", "--no-renames", "--name-only", "--pretty=format:", "-z", commit,
+      "show", "--no-renames", "--name-only", "--ignore-submodules=none", "--pretty=format:", "-z", commit,
     ]);
     for (const file of changed) {
       if (isReviewArtifact(file, layout)) {
@@ -1321,9 +1321,9 @@ function commandRecordImplementation(flags) {
       testPolicy.gitTree(project, commit),
       { finding }
     );
+    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors);
     if (greenEvidence.errors.length) fail(greenEvidence.errors.join("; "));
   }
-  finding.implementation_status = status;
   finding.manual = manual;
   finding.test_files = tests;
   finding.commit = status === "fixed" || (status === "already_fixed" && commit !== "none") ? commit : "none";
@@ -1388,6 +1388,7 @@ function commandRecordVerification(flags) {
   if (verifiedBy === "main-agent" && !hasAuthorization(state, "main-agent-verification", id)) {
     fail("主代理验证前必须先用 reviewctl authorize 记录该 finding 的用户授权");
   }
+  finding.verification = status;
   if (status === "pass") {
     if (!["fixed", "already_fixed"].includes(finding.implementation_status)) {
       fail(`${id}: pass 前必须有 implementation_status`);
@@ -1418,6 +1419,7 @@ function commandRecordVerification(flags) {
       reportPath,
       testPolicy.gitTree(project, "HEAD"), { baseline }
     );
+    testPolicy.validateFindingLogs(project, state, data, baseline.policy, verificationErrors);
     if (verificationErrors.length) fail(verificationErrors.join("; "));
     if (baseline.policy.tieringMode === "progressive") {
       const reportFile = path.join(finding.evidence_dir, "verification-result.md").replace(/\\/g, "/");
@@ -1459,7 +1461,6 @@ function commandRecordVerification(flags) {
     finding.unresolved_reason = unresolvedReason;
   }
   if (status !== "pass") state.last_full_run = null;
-  finding.verification = status;
   finding.verified_by = verifiedBy;
   finding.authorization_receipts = { ...finding.authorization_receipts };
   delete finding.authorization_receipts["main-agent-verification"];
@@ -1721,13 +1722,15 @@ function commandAdvance(flags) {
   const baselinePolicy = testPolicy.parseBaselinePolicy(project);
   const projectResult = validateProject(project, config, state, data, baselinePolicy);
   if (projectResult.errors.length) fail(`状态校验失败：${projectResult.errors.join("\nERROR: ")}`);
-  if (!TRANSITIONS[state.current_phase].includes(target)) {
-    fail(`非法状态转移：${state.current_phase} -> ${target}`);
-  }
   const from = state.current_phase;
+  const archive = from !== "report" && projectResult.archivedAuditAttempt;
+  if (archive && target !== "report") {
+    fail("终审提交已脱离 HEAD 历史，保留未裁决候选，执行 advance --to report 后以 incomplete 收尾");
+  }
+  if (!archive && !TRANSITIONS[from].includes(target)) fail(`非法状态转移：${from} -> ${target}`);
   if (flags.finding !== undefined && target !== "repair") fail("--finding 仅用于 advance --to repair");
 
-  if (from === "round_decision" && target !== "adjudication") {
+  if (!archive && from === "round_decision" && target !== "adjudication") {
     const round = roundEntry(state, state.current_round);
     if (baselinePolicy.policy?.tieringMode === "progressive") {
       if (round?.regression_gate?.status !== "pass" || !state.last_full_run) {
@@ -1758,12 +1761,17 @@ function commandAdvance(flags) {
     }
   }
 
-  if (from === "adjudication") {
+  if (!archive && from === "adjudication") {
     const deferredErrors = validateDeferredReviews(state, data);
     if (deferredErrors.length) fail(deferredErrors.join("; "));
   }
 
-  if (from === "baseline" && target === "review") {
+  if (archive) {
+    // Preserve the interrupted round and keep this exit incomplete even if HEAD is restored.
+    state.final_audit.archived_attempt = archive;
+    state.final_audit.reentry_pending = false;
+    event(state, "report", "终审提交不在当前 HEAD 历史中，运行 reviewctl finalize --status incomplete");
+  } else if (from === "baseline" && target === "review") {
     const errors = validateConfig(config);
     if (errors.length) fail(errors.join("; "));
     const baselinePath = path.join(project, EVIDENCE, "baseline.md");
@@ -1924,9 +1932,6 @@ function commandAdvance(flags) {
     const audit = lastAudit(state);
     if (!audit || audit.status !== "complete") fail("先运行 reviewctl record-audit");
     if (audit.new_issues <= 0) fail("终审没有新问题，不应回到 adjudication");
-    if (!gitCommitIsAncestor(project, audit.full_evidence.tested_commit)) {
-      fail("终审提交已脱离 HEAD 历史，保留未裁决候选，执行 advance --to report 后以 incomplete 收尾");
-    }
     reopenCurrentRound(state);
     state.final_audit.reentry_pending = true;
     state.final_audit.reentry_after_round = state.current_round;
@@ -1940,12 +1945,9 @@ function commandAdvance(flags) {
     } else if (audit.status !== "complete") {
       fail("最终审计未完成");
     } else {
-      const reachable = gitCommitIsAncestor(project, audit.full_evidence.tested_commit);
-      if (reachable && audit.new_issues > 0) fail("终审仍有新问题，必须先回到 adjudication 处理后再 report");
+      if (audit.new_issues > 0) fail("终审仍有新问题，必须先回到 adjudication 处理后再 report");
       state.final_audit.reentry_pending = false;
-      event(state, "report", reachable
-        ? "运行 reviewctl finalize --status ..."
-        : "终审提交不在当前 HEAD 历史中，运行 reviewctl finalize --status incomplete");
+      event(state, "report", "运行 reviewctl finalize --status ...");
     }
   } else if (from === "round_decision" && target === "report") {
     if (!state.final_audit.reentry_pending) {
@@ -2094,8 +2096,8 @@ function commandFinalize(flags) {
   const ackEmptyCoverage = boolFlag(flags["ack-empty-coverage"], "ack-empty-coverage");
   const reasons = convergenceReasons(state, config, data, target, { ackEmptyCoverage });
   const auditedCommit = lastAudit(state)?.full_evidence?.tested_commit;
-  if (auditedCommit && !gitCommitIsAncestor(project, auditedCommit)) {
-    reasons.push(`终审提交 ${auditedCommit} 不在当前 HEAD 历史中`);
+  if (validation.archivedAuditAttempt) {
+    reasons.push(`终审提交 ${auditedCommit} 曾脱离 HEAD 历史，只能以 incomplete 收尾`);
   } else if (auditedCommit && gitNameOnlyPaths(project,
       ["diff", "--name-only", "--ignore-submodules=none", "-z", auditedCommit, "HEAD", "--", ".", ":(exclude).review-evidence"]).length) {
     reasons.push("最终审计后项目提交内容发生变化");

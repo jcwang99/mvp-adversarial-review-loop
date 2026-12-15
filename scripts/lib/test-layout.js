@@ -107,19 +107,28 @@ function checkLayout(project, layout) {
 
 // Git status can miss local edits. ls-files -v uses lowercase for assume-unchanged
 // and S/s for skip-worktree. Read the index without changing either flag.
-function hiddenIndexPath(project, paths = []) {
-  const files = execFileSync("git", ["--no-optional-locks", "ls-files", "-v", "-z", "--", ...paths], {
+function checkIndex(project, paths = [], removing = false) {
+  const index = execFileSync("git", ["--no-optional-locks", "ls-files", "-v", "--stage", "-z", "--", ...paths], {
     cwd: project, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
   });
-  return /(?:^|\0)[a-zS] ([^\0]+)/.exec(files)?.[1];
+  const hidden = /(?:^|\0)[a-zS] [^\t\0]+\t([^\0]+)/.exec(index)?.[1];
+  if (hidden) throw new Error(`存在 assume-unchanged 或 skip-worktree 标记，无法确认 ${JSON.stringify(hidden)} 的内容，请保留本地改动并使用干净的完整检出`);
+  // Git status misses local files inside uninitialized submodules, even with --ignored.
+  for (const [, file] of index.matchAll(/(?:^|\0). 160000 [^\t\0]+\t([^\0]+)/g)) {
+    const dir = path.join(project, file);
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat || (stat.isDirectory() && !fs.readdirSync(dir).length)) continue;
+    if (removing || !stat.isDirectory() || !fs.existsSync(path.join(dir, ".git"))) {
+      throw new Error("gitlink 路径有本地内容，请保留现场并核对 " + JSON.stringify(file));
+    }
+  }
 }
 
 // Outside evidence, only ignore untracked review files in the three dedicated directories.
 function projectClean(project, layout) {
   checkLayout(project, layout);
   const paths = [".", ":(exclude)" + EVIDENCE];
-  const hidden = hiddenIndexPath(project, paths);
-  if (hidden) throw new Error(`主工作树存在 assume-unchanged 或 skip-worktree 标记，无法确认 ${JSON.stringify(hidden)} 的内容，请保留本地改动并使用干净的完整检出`);
+  checkIndex(project, paths);
   const status = execFileSync("git", ["--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
     "--ignore-submodules=none", "--", ...paths], { cwd: project, encoding: "utf8" });
   return status.split("\0").every(line => !line || (line.startsWith("?? ") &&
@@ -146,6 +155,6 @@ function checkAdjacentFiles(project, paths, layout = DEFAULT_LAYOUT, allowMissin
 }
 
 module.exports = {
-  DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, checkDirectory, checkLayout, hiddenIndexPath, projectClean, isReviewArtifact, canContainInlineTests,
+  DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, checkDirectory, checkLayout, checkIndex, projectClean, isReviewArtifact, canContainInlineTests,
   isCandidateTestFile, isReproductionTestFile, isAdjacentTestFile, isFormalTestFile, validateAdjacentPaths, checkAdjacentFiles,
 };

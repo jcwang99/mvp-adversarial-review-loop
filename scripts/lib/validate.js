@@ -858,9 +858,10 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
   const currentAudit = state.final_audit.attempts.find(attempt => attempt.attempt === state.final_audit_attempt);
   const closing = ["final_audit", "report"].includes(state.current_phase);
   const startedHead = state.final_audit.started_head;
-  const archivedAudit = closing && currentAudit?.status === "complete" &&
-    currentAudit.full_evidence?.tested_commit === startedHead && !git.inHistory(startedHead) ? currentAudit : null;
-  const failedAuditHead = closing && (currentAudit?.status === "failed" || archivedAudit) ? startedHead : null;
+  const archivedExit = state.current_phase === "report" && state.final_audit.archived_attempt === state.final_audit_attempt;
+  const archivedAudit = (closing || state.final_audit.reentry_pending) && currentAudit?.status === "complete" &&
+    currentAudit.full_evidence?.tested_commit === startedHead && (archivedExit || !git.inHistory(startedHead)) ? currentAudit : null;
+  const failedAuditHead = archivedAudit || (closing && currentAudit?.status === "failed") ? startedHead : null;
   const hasBaseline = exists(baselinePath);
   const layout = baselinePolicy?.layout;
   try {
@@ -874,6 +875,8 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
   }
   testPolicy.validateAdjacentPromotions(project, state, data, errors);
   const batches = testPolicy.batchChecks(project, state, errors, git, failedAuditHead);
+  // Check the recorded batches as historical evidence before leaving reentry.
+  const batchState = archivedAudit && !closing ? { ...state, current_phase: "report" } : state;
   if (state.current_phase !== "baseline" || !hasBaseline) errors.push(...policyErrors);
   if (hasBaseline && /\[TODO\]/.test(fs.readFileSync(baselinePath, "utf8"))) {
     warnings.push("baseline.md 仍有 [TODO]");
@@ -883,18 +886,20 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
       validateRoundCandidates(project, round, data, errors, state.current_round);
       const atDecision = round.round === state.current_round && state.current_phase === "round_decision";
       if (baselinePolicy?.tieringMode === "progressive" && (!atDecision || round.regression_gate)) {
-        testPolicy.validateRoundRegression(project, round, errors, { requireCurrentHead: atDecision, baseline, failedAuditHead });
+        const requireCurrentHead = atDecision && !(archivedAudit && round.regression_gate.tested_commit === startedHead);
+        testPolicy.validateRoundRegression(project, round, errors, { requireCurrentHead, baseline, failedAuditHead });
         if (!atDecision && round.regression_gate?.status !== "pass") errors.push(`round ${round.round}: 历史轮次缺少通过的 full regression gate`);
       }
-      if (round.round !== state.current_round || !["verification", "round_decision"].includes(state.current_phase)) {
-        testPolicy.validateAdjacentBatch(project, round, state, data, errors, baselinePolicy, batches);
+      if (round.round !== state.current_round || !["verification", "round_decision"].includes(batchState.current_phase)) {
+        testPolicy.validateAdjacentBatch(project, round, batchState, data, errors, baselinePolicy, batches);
       }
     }
   }
-  if (["final_audit", "report"].includes(state.current_phase) && state.final_audit_attempt > 0) {
-    testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy, batches);
+  if ((closing || archivedAudit) && state.final_audit_attempt > 0) {
+    testPolicy.validateFinalAdjacentBatch(project, batchState, data, errors, state.final_audit_attempt, baselinePolicy, batches);
   }
   validateAudits(project, state, errors, data, { ...baseline, archivedAudit });
+  testPolicy.validateFindingLogs(project, state, data, baselinePolicy, errors);
 
   for (const finding of data.findings) {
     validateFindingFiles(project, finding, errors, state, layout, git);
@@ -961,7 +966,7 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
   if (cov.adjusted !== null && cov.adjusted < 0.8) {
     warnings.push(`调整后覆盖率 ${cov.adjusted_percent}% < 80%`);
   }
-  return { errors, warnings, coverage: cov };
+  return { errors, warnings, coverage: cov, archivedAuditAttempt: archivedAudit?.attempt };
 }
 
 function hasRepairChange(files, evidenceDir, manual, tests = [], layout) {

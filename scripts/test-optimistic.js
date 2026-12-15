@@ -37,6 +37,7 @@ write(project, ".review-evidence/baseline-full.log", "COMMAND=node test.js\nEXIT
 write(project, ".review-evidence/baseline-quality.log", "QUALITY_COMMAND=node --check src.js\nEXIT_CODE=0\n");
 write(project, "test.js", "process.exit(0);\n");
 execFileSync("git", ["add", "test.js"], { cwd: project });
+git(project, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", project, "deps/local vendor"]);
 execFileSync("git", ["commit", "-qm", "test: add fixture"], { cwd: project });
 
 const statePath = path.join(project, ".review-evidence/state.json");
@@ -156,6 +157,15 @@ for (const log of [original.testLog, original.qualityLog]) {
   fs.renameSync(path.join(worktree, log), path.join(project, log));
 }
 recordCandidate(first, worktree);
+// A fresh worktree has an empty gitlink. Git status misses files placed inside it.
+const localFile = "deps/local vendor/local.txt";
+write(worktree, localFile, "local notes\n");
+probe("uninitialized-submodule", "node test.js --impacted", /gitlink/);
+assert.throws(() => promote(first), /gitlink/);
+assert.throws(() => discard(first), /gitlink/);
+assert.equal(entry(first).status, "candidate_green");
+assert.equal(fs.readFileSync(path.join(worktree, localFile), "utf8"), "local notes\n");
+fs.unlinkSync(path.join(worktree, localFile));
 // Only the disposable fixture changes index flags. The CLI must leave them intact.
 const indexPath = git(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
 for (const flag of ["assume-unchanged", "skip-worktree"]) {

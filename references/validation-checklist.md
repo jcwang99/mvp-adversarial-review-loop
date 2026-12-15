@@ -31,6 +31,6 @@
 
 ## 测试日志和相邻批测
 
-1. 每次执行用 `run-logged --log <新路径> --command "<完整命令>"`，质量检查加 `--quality`。登记时引用 `.review-evidence/` 内的原始日志，核对开头的 `COMMAND=`（质量用 `QUALITY_COMMAND=`）、末尾的 `EXIT_CODE=` 和配对的 `REVIEWCTL_BEGIN/END`。终端截断读原日志。复制或改名仍属同次运行。计数按实际用例核对。
+1. 每次执行用 `run-logged --log <新路径> --command "<完整命令>"`，质量检查加 `--quality`。登记时引用 `.review-evidence/` 内的原始日志，核对开头的 `COMMAND=`（质量用 `QUALITY_COMMAND=`）、末尾的 `EXIT_CODE=` 和配对的 `REVIEWCTL_BEGIN/END`。终端截断读原日志。不同 finding 的实现、质量检查和独立验证各用自己的日志。复制或改名仍属同次运行。轮末复用 full 走 `record-round-regression --reuse`。计数按实际用例核对。
 2. `adjacent-plan --scope round` 对应 `record-adjacent-batch`，`--scope all` 对应 `record-final-adjacent-batch --attempt K`。原样执行并登记计划的 `command`。`--log` 用本次独立日志，例如 `adjacent-1.log`。CLI 自动写 `adjacent-batch.md` 和 `log_sha256`，禁止把生成报告传给 `--log`。
 3. 按[项目测试契约](evidence-structure.md#项目测试契约)填写 `Review test root`、`Test file patterns` 和相邻命令。`{test_paths}` 传相对路径，`{test_stems}` 传去掉最后一个扩展名的文件名。需逐个选取目标时在 `Adjacent selector flag` 填单个重复选项。无法一一映射时使用项目脚本。

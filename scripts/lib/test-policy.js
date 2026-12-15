@@ -274,26 +274,34 @@ function* archivedBatches(project, state, errors) {
 }
 
 // One index per validation. Distinct unmarked logs may have identical bytes.
-function validateAdjacentHistory(project, state, errors, pending = null) {
-  const live = [...state.final_audit.preflight_batches, ...state.rounds.map(round => round.adjacent_batch)].filter(Boolean);
-  if (!live.length && !pending) return;
+function logIndex(project) {
   const files = new Set();
   const runs = new Set();
-  function index(batch, check) {
-    const file = resolveEvidencePath(project, batch.log, [], "adjacent batch log");
-    if (!file) return;
+  return log => {
+    if (!log) return false;
+    const file = resolveEvidencePath(project, log, [], "log");
+    if (!file) return false;
     const { dev, ino } = fs.statSync(file, { bigint: true });
     const key = `${dev}:${ino}`;
     const id = logFooterId(file);
-    if (check && (files.has(key) || (id && runs.has(id)))) {
-      errors.push(`相邻批测必须使用本次独立运行的日志，重跑请使用新的 --log 路径：${batch.log}`);
-    }
+    const duplicate = files.has(key) || (id && runs.has(id));
     files.add(key);
     if (id) runs.add(id);
+    return duplicate;
+  };
+}
+
+function validateAdjacentHistory(project, state, errors, pending = null) {
+  const live = [...state.final_audit.preflight_batches, ...state.rounds.map(round => round.adjacent_batch)].filter(Boolean);
+  if (!live.length && !pending) return;
+  const index = logIndex(project);
+  for (const archived of archivedBatches(project, state, errors)) index(archived.log);
+  if (pending) {
+    for (const batch of live) index(batch.log);
   }
-  for (const archived of archivedBatches(project, state, errors)) index(archived, false);
-  for (const batch of live) index(batch, !pending);
-  if (pending) index(pending, true);
+  for (const batch of pending ? [pending] : live) {
+    if (index(batch.log)) errors.push(`相邻批测必须使用本次独立运行的日志，重跑请使用新的 --log 路径：${batch.log}`);
+  }
 }
 
 function validateAdjacentLog(project, batch, state, round = batch.round ?? state.current_round) {
@@ -426,10 +434,27 @@ function* findingLogs(project, data) {
       const green = report("implementation-result.md", "Reviewctl GREEN Evidence");
       yield green?.full_suite?.log;
       yield green?.fast_suite?.log;
+      if (green?.quality_checks?.status === "pass") yield green.quality_checks.log;
     }
     if (item.verification === "pass") {
       yield report("verification-result.md", "Reviewctl Verification Evidence")?.regression?.log;
     }
+  }
+}
+
+function validateFindingLogs(project, state, data, policy, errors) {
+  if (!data.findings.length) return;
+  const index = logIndex(project);
+  index(policy?.baselineLog);
+  index(policy?.qualityLog);
+  for (const round of state.rounds) {
+    for (const gate of [round.regression_gate, ...round.regression_gate_attempts]) {
+      // --reuse deliberately references an existing baseline, verification or round run.
+      if (!gate?.reused_from) index(gate?.run?.log);
+    }
+  }
+  for (const log of findingLogs(project, data)) {
+    if (index(log)) errors.push(`每项实现和验证必须使用独立运行的日志，发现重复引用：${log}`);
   }
 }
 
@@ -1099,6 +1124,7 @@ module.exports = {
   sameEvidenceFile,
   sameRunLog,
   findingLogs,
+  validateFindingLogs,
   validateBatchResult,
   validateAdjacentLog,
   validateAdjacentHistory,

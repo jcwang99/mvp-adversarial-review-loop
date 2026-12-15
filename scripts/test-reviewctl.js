@@ -616,6 +616,8 @@ test("FUNC-002 a terminal manual merge cannot silently reopen verification", () 
   write(project, `${evidence}/implementation-result.md`, "# Manual implementation\nRED GREEN\n## Manual Merge Guidance\nconflict\n");
   run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
   run(project, ["record-verification", "--id", id, "--status", "blocked_by_user_changes"]);
+  assert.match(String(run(project, ["record-implementation", "--id", id, "--status", "blocked", "--reason", "duplicate"],
+    { expectFail: true }).stderr), /已终结/);
   run(project, ["advance", "--to", "verification"], { expectFail: true });
   const { state, findings: [finding] } = JSON.parse(run(project, ["status", "--json"]));
   assert.equal(finding.verification, "blocked_by_user_changes");
@@ -1602,6 +1604,20 @@ test("a completed verification selects the requested next repair without skippin
   run(project, ["record-verification", "--id", first, "--status", "pass", "--adjacent-reason", "manual fixture"]);
   run(project, select);
   assert.equal(JSON.parse(run(project, ["status", "--json"])).state.active_finding, "R1-F003-FUNC");
+  const third = evidence.replace(first, "R1-F003-FUNC");
+  write(project, third + "/implementation-result.md", "# Manual implementation\nRED GREEN\n");
+  run(project, ["record-implementation", "--id", "R1-F003-FUNC", "--status", "already_fixed", "--manual"]);
+  run(project, ["advance", "--to", "verification"]);
+  const report = "/verification-result.md";
+  const copy = fs.readFileSync(path.join(project, evidence + report), "utf8");
+  write(project, third + report, copy);
+  const verify = ["record-verification", "--id", "R1-F003-FUNC", "--status", "pass", "--adjacent-reason", "manual fixture"];
+  assert.match(String(run(project, verify, { expectFail: true }).stderr), /独立.*日志/);
+  write(project, third + report, "# Manual review\n**Final Verdict**: pass\n");
+  run(project, verify);
+  run(project, ["validate"]);
+  write(project, third + report, copy);
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /独立.*日志/);
 });
 
 test("max_rounds cannot be changed after init", () => {
@@ -2515,6 +2531,24 @@ test("diff.ignoreSubmodules=all cannot hide a user-staged submodule from guard-c
   assert.equal(git("-C", "vendor", "rev-parse", "HEAD"), updated);
 });
 
+test("diff.ignoreSubmodules=all cannot hide a submodule fix from record-implementation", () => {
+  const project = makeProject();
+  const stageUpdate = prepareSubmoduleUpdate(project);
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  init(project);
+  const id = "R1-F001-FUNC";
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_fix" });
+  git("config", "diff.ignoreSubmodules", "all");
+  run(project, ["advance", "--to", "repair"]);
+  stageUpdate();
+  write(project, "tests/fix.test.js", "// R1-F001-FUNC\n");
+  git("add", "tests/fix.test.js");
+  testPolicyFixtures.writeGreenEvidence(project, evidence, git("write-tree"));
+  run(project, ["guard-commit", "--finding", id, "--test", "tests/fix.test.js"]);
+  git("commit", "-qm", "update dependency and add regression test");
+  run(project, ["record-implementation", "--id", id, "--status", "fixed", "--commit", git("rev-parse", "HEAD"), "--test", "tests/fix.test.js"]);
+});
+
 test("diff.ignoreSubmodules=all cannot hide a submodule update after final audit", () => {
   const project = makeProject();
   const stageUpdate = prepareSubmoduleUpdate(project);
@@ -2840,6 +2874,61 @@ test("an amended audit with new issues can only close incomplete and preserves i
   run(project, ["finalize", "--status", "incomplete"]);
   run(project, ["validate"]);
   assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), /只记录了 0 个 finding/);
+  assert.ok(fs.existsSync(path.join(project, dir, "inbox/FA-001/counterexample.md")));
+});
+
+for (const phase of ["adjudication", "round_decision"]) test(`amend during audit reentry in ${phase} only permits incomplete`, () => {
+  const project = makeProject();
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  const started = git("rev-parse", "HEAD");
+  const snapshot = () => JSON.parse(run(project, ["status", "--json"]));
+  init(project, 3);
+  const baseline = path.join(project, ".review-evidence/baseline.md");
+  fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8").replace("Tiering mode: default", "Tiering mode: progressive"));
+  const full = testPolicyFixtures.fullSuite(project, ".review-evidence", testPolicy.gitTree(project, started), ".review-evidence/baseline-full.log");
+  writeJson(project, ".review-evidence/baseline-full.json", { full_suite: { ...full, tested_commit: started } });
+  for (const round of [1, 2]) {
+    startAdjudication(project, round);
+    run(project, ["advance", "--to", "round_decision"]);
+    run(project, ["record-round-regression", "--reuse"]);
+  }
+  run(project, ["advance", "--to", "final_audit"]);
+  const dir = ".review-evidence/round-2/final-audit/attempt-1";
+  write(project, dir + "/blind-scan.md", "review_status: complete\nFound a potential regression.\n");
+  testPolicyFixtures.writeAuditEvidence(project, dir, "pass", 1);
+  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "1", "--auditor", "audit"]);
+  run(project, ["advance", "--to", "adjudication"]);
+  if (phase === "round_decision") {
+    const evidence = ".review-evidence/round-2/R2-F001-FUNC";
+    write(project, evidence + "/counterexample.md", "Contract mismatch.\n");
+    write(project, evidence + "/adjudication.md", "**Status**: needs-evidence\nMissing environment.\n");
+    run(project, ["record-finding", "--id", "R2-F001-FUNC", "--role", "FUNC", "--original-id", "FA-001",
+      "--source", "final-audit", "--audit-attempt", "1", "--severity", "P3", "--decision", "needs-evidence",
+      "--reproduction-status", "blocked", "--needs-evidence-clarity", "clear_claim_lacking_env"]);
+    run(project, ["advance", "--to", "round_decision"]);
+  } else {
+    assertCommandFails(project, ["advance", "--to", "report"]);
+  }
+  const before = snapshot();
+  git("commit", "--amend", "-qm", "edit title");
+  const next = phase === "adjudication" ? "round_decision" : "review";
+  assert.match(String(run(project, ["advance", "--to", next], { expectFail: true }).stderr), /advance --to report/);
+  assert.match(run(project, ["advance", "--to", "report"]), /finalize --status incomplete/);
+  run(project, ["validate"]);
+  git("checkout", "-q", "--detach", started);
+  run(project, ["validate"]);
+  for (const status of ["converged", "converged_with_manual_merge"]) {
+    const error = run(project, ["finalize", "--status", status, "--ack-empty-coverage"], { expectFail: true });
+    assert.match(String(error.stderr), /终审提交.*HEAD/);
+  }
+  assert.match(run(project, ["finalize", "--status", "incomplete"]), /终审提交.*HEAD/);
+  const after = snapshot();
+  assert.equal(after.state.overall_status, "incomplete");
+  assert.equal(after.state.final_audit.reentry_pending, false);
+  assert.deepEqual(after.state.rounds, before.state.rounds);
+  assert.equal(after.state.rounds_consumed, before.state.rounds_consumed);
+  assert.deepEqual(after.state.final_audit.attempts, before.state.final_audit.attempts);
+  assert.deepEqual(after.findings, before.findings);
   assert.ok(fs.existsSync(path.join(project, dir, "inbox/FA-001/counterexample.md")));
 });
 
