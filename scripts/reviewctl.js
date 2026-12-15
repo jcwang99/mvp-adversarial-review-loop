@@ -369,6 +369,11 @@ function retireRegressionGate(round) {
   round.regression_gate = null;
 }
 
+function checkGateRetry(round, status) {
+  if (round.gate_failure_pending) fail("先 advance --to adjudication，登记失败候选并裁决，重新关轮后再测");
+  if (status === "fail") round.gate_failure_pending = true;
+}
+
 function commandRecordAdjacentBatch(flags, final = false) {
   const project = projectRoot(flags);
   const { config, state, data } = loadAll(project);
@@ -413,6 +418,7 @@ function commandRecordAdjacentBatch(flags, final = false) {
   errors.push(...testPolicy.validateAdjacentLog(project, batch, state));
   testPolicy.validateAdjacentHistory(project, state, errors, batch);
   if (errors.length) fail(errors.join("; "));
+  checkGateRetry(round, status);
   batch.log_sha256 = testPolicy.sha256File(path.resolve(project, batch.log));
 
   const batches = state.final_audit.preflight_batches;
@@ -559,6 +565,7 @@ function commandRecordRoundRegression(flags) {
   testPolicy.validateRoundRegression(project, { ...round, regression_gate: gate }, checkErrors, { baseline: policy });
   if (checkErrors.length) fail(checkErrors.join("; "));
 
+  checkGateRetry(round, status);
   if (reuse && FINDING_ID.test(receipt.source)) {
     // Re-adjudication can replace a live verification report in a later round.
     gate.evidence_file = archiveEvidence(project, inputPath,
@@ -1304,7 +1311,6 @@ function commandRecordImplementation(flags) {
     if (!commitExists(project, commit)) fail(`commit 不存在：${commit}`);
     if (!gitCommitIsAncestor(project, commit)) fail(`already_fixed 的 commit 不在当前 HEAD 历史中：${commit}`);
   }
-  finding.implementation_status = status;
   if (status === "fixed") {
     if (!/^[0-9a-f]{7,40}$/i.test(commit)) fail("fixed 必须提供合法 --commit");
     if (!commitExists(project, commit)) fail(`commit 不存在：${commit}`);
@@ -1327,9 +1333,10 @@ function commandRecordImplementation(flags) {
       testPolicy.gitTree(project, commit),
       { finding }
     );
-    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors);
+    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors, finding);
     if (greenEvidence.errors.length) fail(greenEvidence.errors.join("; "));
   }
+  finding.implementation_status = status;
   finding.manual = manual;
   finding.test_files = tests;
   finding.commit = status === "fixed" || (status === "already_fixed" && commit !== "none") ? commit : "none";
@@ -1652,6 +1659,13 @@ function completeRound(project, state, data) {
   const errors = [];
   const counts = countRoundCandidates(project, entry, data, errors);
   if (errors.length) fail(errors.join("; "));
+  if (entry.gate_failure_pending) {
+    // A duplicate can link to a previously adjudicated finding; a screened preference cannot.
+    if (counts.replay_eligible + counts.duplicates <= entry.replay_eligible + entry.duplicates) {
+      fail("门禁失败后须用 new-inbox 补记失败候选，独立裁决或关联重复项后再关轮");
+    }
+    delete entry.gate_failure_pending;
+  }
   // Reopened work may change HEAD. Retain the earlier run as history, not as the new gate.
   if (entry.regression_gate && (!state.last_full_run || entry.regression_gate.tested_commit !== gitHead(project))) {
     retireRegressionGate(entry);
@@ -1682,6 +1696,7 @@ function roundDecisionHint(project, config, state, data) {
   }
   const round = roundEntry(state, state.current_round);
   const aggregate = state.final_audit.preflight_batches.find((item) => item.attempt === state.final_audit_attempt + 1);
+  if (round?.gate_failure_pending) return "advance --to adjudication，登记失败候选并裁决";
   if ([round?.regression_gate, round?.adjacent_batch, aggregate].some((gate) => ["fail", "inconclusive"].includes(gate?.status))) {
     return "检查未通过的门禁，重测或 advance --to adjudication";
   }
@@ -1738,6 +1753,7 @@ function commandAdvance(flags) {
 
   if (!archive && from === "round_decision" && target !== "adjudication") {
     const round = roundEntry(state, state.current_round);
+    if (round?.gate_failure_pending) fail("全历史相邻测试或轮末门禁失败，先 advance --to adjudication 登记失败候选并裁决");
     if (baselinePolicy.policy?.tieringMode === "progressive") {
       if (round?.regression_gate?.status !== "pass" || !state.last_full_run) {
         fail("必须先通过当前 HEAD 的轮末 full regression gate");

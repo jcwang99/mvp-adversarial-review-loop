@@ -294,7 +294,7 @@ reviewctl optimistic-promote --id ID
 1. 所有 accepted 项终结后 `advance --to round_decision`。CLI 结算轮次与预算，先查 `status --json` 的 `next_action`。
 2. `progressive` 每轮要求当前 HEAD 的 full 证据。已有有效 pass 就跳过登记。运行时、依赖、环境变量、外部服务、数据及长测条件均未变，且无新失败、flaky 或现场重跑要求时，先 `record-round-regression --reuse`。CLI 核对最近成功的 full（结构化基线、验证或轮末实跑）的 HEAD、产品工作区、baseline、证据及日志哈希。复用验证报告时，CLI 保存 `verification-full-<sha256>.md` 快照，允许下一轮重裁决后更新当前报告。保留原始日志，由主代理核实 Git 之外的输入。
    - 产品文件带有 `assume-unchanged` 或 `skip-worktree` 时，即使 `git status` 为空，CLI 也无法确认工作区内容，会拒绝 `--reuse`。用 `git ls-files -v` 核对提示路径，保留本地改动和索引标记。稀疏检出可另用当前 HEAD 的干净完整工作树实跑 full。
-   - 不能复用时，在干净的当前 HEAD 实跑一次 full。用独立日志和 JSON 登记 `record-round-regression --status pass|fail --evidence FILE`。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞回裁决。
+   - 不能复用时，在干净的当前 HEAD 实跑一次 full。用独立日志和 JSON 登记 `record-round-regression --status pass|fail --evidence FILE`。无法运行用 `--status inconclusive --reason TEXT`。失败按 §5.3 第 3 步回裁决，阻塞排除后可直接重测。
 3. 按 §5.3 完成本轮相邻批测。相邻批测失败或阻塞会归档当前轮已通过的 full，清除复用资格。先解决阻塞、重测相邻计划，再补缺失的门禁。
 4. 选择下一步。
    - `final_audit.reentry_pending=true` 时优先按 §6.3 决定补评、重新终审或收尾。补评完成后直接重新终审，无需重新累计安静轮次。
@@ -310,7 +310,7 @@ reviewctl optimistic-promote --id ID
 
 1. **每轮末尾**：`reviewctl adjacent-plan --scope round` 仅选择在本轮 verification 登记的测试。按输出运行后，用 `record-adjacent-batch --status ... --command ... --exit-status ... --tree-hash ... --tested-commit ... --log ... --test-count ... --failed-count ...` 登记。本轮没有测试则跳过。finding 源自更早轮次但本轮才完成验证时，测试计入本轮。
 2. **每次终审前**：`reviewctl adjacent-plan --scope all` 合并历史登记清单，按本节第 4 条核对已登记的升级；无剩余路径时不要求聚合批测。否则在当前 HEAD 对应的代码状态上执行，并用 `record-final-adjacent-batch --attempt K` 加同样的证据参数登记，`K = final_audit_attempt + 1`。记录后 HEAD、路径或测试内容改变时，须重新运行；已有轮末通过记录不能替代本次聚合。代码状态、测试内容和日志真实性由主代理对照原始运行核实。
-3. **失败或阻塞**：失败附 `--failed-finding ID`（失败用例原所属 finding，可跨轮），阻塞附 `--reason`。聚合未通过不能进入终审；`advance --to adjudication` 可重开当前轮，回到 adjudication 后用 `new-inbox` 为本轮已登记角色补建独立目录，保留失败场景的交接，按独立复现、裁决、TDD、验证处理，重新关轮时自动结算。重跑沿用尚未启动的审计 attempt，但用新的日志路径；脚本将旧记录归档为 `adjacent-batch-attempt-N.md`，原始日志不得覆盖。重新判断轮次条件；批测本身不消耗新常规轮或终审次数。
+3. **失败或阻塞**：失败附 `--failed-finding ID`（失败用例原所属 finding，可跨轮），阻塞附 `--reason`。聚合未通过不能进入终审。轮末 full、相邻批测或聚合登记 `fail` 后，必须 `advance --to adjudication` 重开当前轮。用 `new-inbox` 为本轮已登记角色补建目录，保留失败场景的交接和原日志。逐项独立复现并裁决，已有同一问题时映射到原 finding。CLI 在关轮时检查已新增裁决或重复候选，主代理核对所有失败项的对应关系。只登记阻塞 `inconclusive` 时可排除阻塞后直接重测。重跑沿用尚未启动的审计 attempt，但用新的日志路径；脚本将旧记录归档为 `adjacent-batch-attempt-N.md`，原始日志不得覆盖。重新判断轮次条件；批测本身不消耗新常规轮或终审次数。
 4. **升级正式测试**：缺陷处理完成、本轮批测通过后，运行 `promote-adjacent-test --test <原相邻路径> --finding <已验证缺陷 ID> --formal-test <已提交正式测试> --reason <覆盖对应关系>`。主代理核对正式用例保留了原断言；登记保存源测试哈希、正式测试路径、提交和哈希。每次生成全历史计划时，只有正式文件在工作树、暂存区均与当前 HEAD 一致，且 HEAD 中的文件内容 SHA-256 仍等于升级登记值，才从聚合中排除原相邻测试。正式文件被修改、删除，或无法与 HEAD 核对时，`adjacent-plan --scope all` 会自动选回原测试。正式测试所属 finding 重新裁决时，旧升级记录保留并失效。重新验证通过后可再次升级。保留原文件及其 fixture，按当次计划执行。
 
 相邻测试登记历史不会随 finding 重裁决清空。已完成轮次的测试文件及其依赖 fixture 必须保留到流程结束；重验新增用例使用新的文件名，不覆盖历史测试。不得通过删除文件或取消登记缩小聚合范围。

@@ -390,6 +390,21 @@ test("an inconclusive adjacent batch permits final audit but cannot converge", (
   const { convergenceReasons } = require("./lib/state");
   const reasons = convergenceReasons(state, { max_rounds: 2 }, { findings: [finding] }, "converged", { ackEmptyCoverage: true });
   assert.ok(reasons.some((reason) => /相邻测试批量验证尚未通过/.test(reason)));
+
+  // Re-adjudication clears the finding's tests but preserves the original round's registry.
+  const deferred = { ...finding, decision: "deferred", verification: "pending", implementation_status: "none",
+    commit: null, test_files: [], adjacent_tests: [], adjacent_status: "not_required", adjacent_round: null };
+  state.adjacent_registry = [{ round: 1, finding_id: finding.id, test_path: finding.adjacent_tests[0] }];
+  state.rounds = [{ round: 1, status: "completed" }, { round: 2, status: "completed" }];
+  const check = (target) => convergenceReasons(state, { max_rounds: 2 }, { findings: [deferred] }, target);
+  for (const status of ["inconclusive", "fail", null]) {
+    state.rounds[0].adjacent_batch = status ? { status } : null;
+    for (const target of ["converged", "converged_with_manual_merge"]) {
+      assert.match(check(target).join(" "), /round 1.*相邻测试批量验证尚未通过/);
+    }
+  }
+  state.rounds[0].adjacent_batch = { status: "pass" };
+  assert.deepStrictEqual(check("converged"), []);
 });
 
 test("reviewctl no longer accepts the removed merged-test argument", () => {
@@ -781,6 +796,23 @@ test("code quality policy requires a baseline result and GREEN evidence tied to 
   assert.deepEqual(testPolicy.validateQualityRun(project, evidence, parsed.policy, "GREEN quality evidence", tree), []);
   assert.match(testPolicy.validateQualityRun(project, { ...evidence, exit_status: 1 }, parsed.policy, "GREEN quality evidence", tree).join("; "), /exit_status/);
   assert.match(testPolicy.validateQualityRun(project, { ...evidence, tree_hash_after: "f".repeat(40) }, parsed.policy, "GREEN quality evidence", tree).join("; "), /tree hash/);
+  const id = "R1-F001-FUNC";
+  const dir = ".review-evidence/round-1/" + id;
+  const { guardCommit } = require("./lib/validate");
+  const data = { findings: [{ id, evidence_dir: dir, decision: "accepted" }] };
+  const state = { rounds: [], repair_baseline_index: { files: {}, head: testPolicyFixtures.git(project, ["rev-parse", "HEAD"]) } };
+  write(project, "src/fix.js", "module.exports = 1;\n");
+  testPolicyFixtures.git(project, ["add", "src/fix.js"]);
+  const staged = testPolicyFixtures.git(project, ["write-tree"]);
+  const full = testPolicyFixtures.fullSuite(project, dir, staged);
+  const guard = qualityLog => {
+    const quality_checks = { ...evidence, log: qualityLog, tree_hash_before: staged, tree_hash_after: staged };
+    write(project, dir + "/implementation-result.md", "## Reviewctl GREEN Evidence\n```json\n" +
+      JSON.stringify({ full_suite: full, quality_checks }) + "\n```\n");
+    return guardCommit(project, id, [], data, state);
+  };
+  assert.match(guard(parsed.policy.qualityLog).join(" "), /独立运行的日志/);
+  assert.deepEqual(guard(log), []);
   write(project, log, `QUALITY_COMMAND=${qualityCommand}\nEXIT_CODE=1\n`);
   assert.match(testPolicy.validateQualityRun(project, evidence, parsed.policy, "GREEN quality evidence", tree).join("; "), /EXIT_CODE=0/);
 });
@@ -1341,11 +1373,24 @@ test("full happy path reaches converged", () => {
   assert.match(String(failedAggregate.stderr), /全历史相邻测试/);
   run(project, ["advance", "--to", "adjudication"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"))).final_audit_attempt, 0);
+  assert.match(String(run(project, ["advance", "--to", "round_decision"], { expectFail: true }).stderr), /失败候选/);
+  addCandidate(project, 2, "FUNC-002");
+  recordRejectedCandidate(project, 2, 1, ["FUNC-002"]);
   run(project, ["advance", "--to", "round_decision"]);
-  // Follow the pure rename even when a later commit extends the test.
   const git = (...args) => testPolicyFixtures.git(project, args);
+  const formal = "tests/app.test.js";
+  const verified = git("rev-parse", "HEAD");
+  git("rm", "-q", formal);
+  git("commit", "-qm", "delete the verified test");
+  write(project, formal, "// unrelated test at the original path\n");
+  git("add", formal);
+  git("commit", "-qm", "reuse the deleted path");
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /测试文件不存在/);
+  git("checkout", "-q", "--detach", verified);
+
+  // Follow the pure rename even when a later commit extends the test.
   const renamed = "tests/renamed.test.js";
-  git("mv", "tests/app.test.js", renamed);
+  git("mv", formal, renamed);
   git("commit", "-qm", "rename a regression test");
   run(project, ["validate"]);
   const pureRename = git("rev-parse", "HEAD");
@@ -1354,6 +1399,16 @@ test("full happy path reaches converged", () => {
   git("commit", "-qam", "append another regression");
   run(project, ["validate"]);
   const extended = git("rev-parse", "HEAD");
+
+  // Reusing the old name neither invalidates nor replaces the moved test.
+  write(project, formal, "// unrelated test at the original path\n");
+  git("add", formal);
+  git("commit", "-qm", "reuse the old name after a rename");
+  run(project, ["validate"]);
+  git("rm", "-q", renamed);
+  git("commit", "-qm", "remove only the moved test");
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /测试文件不存在/);
+  git("checkout", "-q", "--detach", extended);
 
   // Restoring the original bytes cannot turn a deletion or a rewrite into a pure rename.
   git("rm", "-q", renamed);
@@ -2243,7 +2298,7 @@ test("test file naming supports final audit and multiple languages", () => {
   assert.equal(inline("src/lib.rs"), true);
   assert.equal(inline("src/login.test.js"), false);
   assert.equal(inline("pkg/login_test.go"), false);
-  assert.equal(hasRepairChange(["src/lib.zig"], null, false, ["src/lib.zig"], { patterns: ["{name}.zig"] }), true);
+  assert.equal(hasRepairChange(["src/lib.zig"], null, false, ["src/lib.zig"], { root: "tests/review", patterns: ["{name}.zig"] }), true);
   assert.ok(isCandidateTestFile("r1_sec_001.test.js"));
   assert.ok(isCandidateTestFile("r1_finalaudit_fa-001.test.js"));
   assert.ok(isCandidateTestFile("r1_perf_001_test.py"));

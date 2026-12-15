@@ -79,7 +79,16 @@ function project(t) {
     policy.validateFinalAdjacentBatch(root, readState(), readData(), result, attempt);
     return result.join("; ");
   };
-  return { root, cli, git, write, readState, readData, save, plan, execute, record, recordRound, errors, roundErrors };
+  // These synthetic batch fixtures have no inbox. The CLI lifecycle suite
+  // exercises actual adjudication and accounting before a retry.
+  const adjudicate = () => {
+    const state = readState();
+    const round = state.rounds.at(-1);
+    assert.equal(round.gate_failure_pending, true);
+    delete round.gate_failure_pending;
+    save(state, readData());
+  };
+  return { root, cli, git, write, readState, readData, save, plan, execute, record, recordRound, errors, roundErrors, adjudicate };
 }
 
 test("round plan runs only that round; aggregate detects a regression in an earlier round", (t) => {
@@ -97,6 +106,8 @@ test("round plan runs only that round; aggregate detects a regression in an earl
   p.git("add", "src.js"); p.git("commit", "-qm", "repair regression");
   const repaired = p.execute("all");
   assert.equal(repaired.exit, 0);
+  assert.throws(() => p.record(repaired), /adjudication/);
+  p.adjudicate();
   p.record(repaired);
   assert.equal(p.errors(), "");
   const archived = fs.readFileSync(path.join(p.root, ".review-evidence/round-2/final-audit/attempt-1/adjacent-batch-attempt-1.md"), "utf8");
@@ -165,7 +176,10 @@ for (const scope of ["round", "all"]) {
     assert.throws(() => record({ ...first, log: copy }), /独立.*日志|新的 --log/);
     assert.deepEqual(p.readState(), before);
     p.write(file, original);
-    record(p.execute(scope));
+    const retry = p.execute(scope);
+    assert.throws(() => record(retry), /adjudication/);
+    p.adjudicate();
+    record(retry);
     assert.equal(scope === "all" ? p.errors() : p.roundErrors(2), "");
   });
 
@@ -238,6 +252,7 @@ test("aggregate retries remember earlier rounds and allow identical independent 
   assert.throws(() => p.record({ ...run, log: prior }), /独立.*日志|新的 --log/);
   const fresh = ".review-evidence/fresh.log";
   p.write(fresh, raw);
+  p.adjudicate();
   p.record({ ...run, log: fresh });
   assert.equal(p.errors(), "");
 });
@@ -513,6 +528,7 @@ test("a failed adjacent preflight retires a prior full pass even after a green r
   const run = p.execute("all");
   p.write(dir + "/failed.log", "COMMAND=" + run.command + "\nEXIT_CODE=1\n");
   p.record({ ...run, log: dir + "/failed.log", exit: 1, failedCount: 1 });
+  p.adjudicate();
   p.record(run);
   const state = p.readState();
   assert.equal(state.rounds[1].regression_gate, null);
@@ -546,6 +562,8 @@ test("a failed full cannot be overwritten with an earlier successful run", t => 
   assert.equal(p.readState().rounds[1].regression_gate.status, "fail");
   p.write(dir + "new.log", "COMMAND=node --test\nEXIT_CODE=0\n");
   p.write(dir + "new.json", JSON.stringify({ full_suite: { ...suite, log: dir + "new.log" } }));
+  assert.throws(() => record("new.json"), /adjudication/);
+  p.adjudicate();
   record("new.json");
 });
 

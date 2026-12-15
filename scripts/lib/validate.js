@@ -353,27 +353,28 @@ function validateReplayEvidence(project, evidenceDir, label, errors, expectedSta
   }
 }
 
-// Follow each move separately so later edits cannot hide a pure rename or undo a deletion.
-function renamedTest(project, finding, file, layout, git) {
-  if (finding.verification !== "pass") return false;
-  const report = path.join(project, finding.evidence_dir, "verification-result.md");
-  if (!exists(report)) return false;
-  const evidence = testPolicy.parseJsonSection(fs.readFileSync(report, "utf8"), "Reviewctl Verification Evidence", "verification").value;
-  const commit = (evidence?.full_test_suite || evidence?.regression)?.tested_commit;
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit) || !git.inHistory(commit)) return false;
-  const changes = gitNameOnlyPaths(project, ["log", "--first-parent", "--reverse", "--format=",
-    "--find-renames=100%", "--diff-filter=DRT", "--name-status", "-z", commit + "..HEAD", "--"]);
-  let current = file;
-  for (let i = 0; i < changes.length;) {
-    const status = changes[i++];
-    const source = changes[i++];
-    const target = status.startsWith("R") ? changes[i++] : null;
-    if (source !== current) continue;
-    if (status !== "R100" || !isFormalTestFile(target, layout)) return false;
-    current = target;
+function renamedTest(project, commit, file, layout, git) {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit) || !git.inHistory(commit)) return null;
+  // The git checks are shared only within this validation. Resolve each history once.
+  const cache = git.testPathsByCommit ??= new Map();
+  if (!cache.has(commit)) {
+    const paths = new Map();
+    const changes = execFileSync("git", ["log", "--first-parent", "--format=",
+      "--find-renames=100%", "--diff-filter=DRT", "--name-status", "-z", commit + "..HEAD", "--"],
+      { cwd: project, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0");
+    // Newest first: a rename inherits its destination's fate, including deletion (null).
+    // An earlier move or deletion overrides any later reuse of the source name.
+    for (let i = 0; i < changes.length - 1;) {
+      const status = changes[i++];
+      const source = changes[i++];
+      const target = status.startsWith("R") ? changes[i++] : null;
+      if (status !== "R100" || !isFormalTestFile(target, layout)) paths.set(source, null);
+      else paths.set(source, paths.has(target) ? paths.get(target) : target);
+    }
+    cache.set(commit, paths);
   }
-  return current !== file && gitTracks(project, current) &&
-    fs.lstatSync(path.join(project, current), { throwIfNoEntry: false })?.isFile();
+  const paths = cache.get(commit);
+  return paths.has(file) ? paths.get(file) : file;
 }
 
 function validateFindingFiles(project, finding, errors, state, layout = testPolicy.readLayout(project), git = commitChecks(project)) {
@@ -462,12 +463,17 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
       errors.push(`${label}: ${finding.implementation_status} 必须登记 unresolved 和原因`);
     }
   }
+  let verifiedCommit;
   if (["pass", "fail", "inconclusive"].includes(finding.verification)) {
     const verificationPath = path.join(evidenceDir, "verification-result.md");
     if (!exists(verificationPath)) {
       errors.push(`${label}: 缺少 verification-result.md`);
     } else {
       const verification = fs.readFileSync(verificationPath, "utf8");
+      if (finding.verification === "pass" && finding.test_files?.length) {
+        const evidence = testPolicy.parseJsonSection(verification, "Reviewctl Verification Evidence", "verification").value;
+        verifiedCommit = (evidence?.full_test_suite || evidence?.regression)?.tested_commit;
+      }
       if (!verdictMatches(verification, finding.verification)) {
         errors.push(`${label}: verification-result.md 的 Final Verdict 与 ${finding.verification} 不一致`);
       }
@@ -518,12 +524,15 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
     const normalized = String(testFile).replace(/\\/g, "/");
     if (!inside(project, path.resolve(project, testFile))) {
       errors.push(`${label}: 测试路径越界：${testFile}`);
-    } else if (!fs.lstatSync(path.resolve(project, testFile), { throwIfNoEntry: false })?.isFile()) {
-      if (!renamedTest(project, finding, normalized, layout, git)) errors.push(`${label}: 测试文件不存在：${testFile}`);
     } else if (!isFormalTestFile(normalized, layout)) {
       errors.push(`${label}: 不是正式测试文件：${testFile}`);
-    } else if (!gitTracks(project, normalized)) {
-      errors.push(`${label}: 测试文件未提交到 git：${testFile}`);
+    } else {
+      const current = finding.verification === "pass" ? renamedTest(project, verifiedCommit, normalized, layout, git) : normalized;
+      if (!current || !fs.lstatSync(path.join(project, current), { throwIfNoEntry: false })?.isFile()) {
+        errors.push(`${label}: 测试文件不存在或验证后路径不连续：${testFile}`);
+      } else if (!gitTracks(project, current)) {
+        errors.push(`${label}: 测试文件未提交到 git：${current}`);
+      }
     }
   }
   if (finding.commit && !["none", "unavailable"].includes(finding.commit)) {
@@ -1023,6 +1032,7 @@ function guardCommit(project, findingId, testPaths, data, state, manual = false)
       stagedTree,
       { finding }
     );
+    testPolicy.validateFindingLogs(project, state, data, greenEvidence.policy, greenEvidence.errors, finding);
     errors.push(...greenEvidence.errors.map((error) => `${findingId}: ${error}`));
   }
   const normalizedTests = (testPaths || []).map((file) => file.replace(/\\/g, "/"));

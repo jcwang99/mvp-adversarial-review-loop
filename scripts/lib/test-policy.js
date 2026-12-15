@@ -427,14 +427,14 @@ function sameRunLog(project, first, second) {
 
 // Inspect only registered reports. An agent can copy a run to the expected
 // destination, so compare the runner ID as well as path aliases.
-function* findingLogs(project, data) {
+function* findingLogs(project, data, pendingFix) {
   for (const item of data?.findings || []) {
     if (!item.evidence_dir) continue;
     function report(name, heading) {
       const file = resolveEvidencePath(project, path.join(item.evidence_dir, name), [], name);
       return file && parseJsonSection(fs.readFileSync(file, "utf8"), heading, name).value;
     }
-    if (item.implementation_status === "fixed") {
+    if (item === pendingFix || item.implementation_status === "fixed") {
       const green = report("implementation-result.md", "Reviewctl GREEN Evidence");
       yield green?.full_suite?.log;
       yield green?.fast_suite?.log;
@@ -446,18 +446,18 @@ function* findingLogs(project, data) {
   }
 }
 
-function validateFindingLogs(project, state, data, policy, errors) {
+function validateFindingLogs(project, state, data, policy, errors, pendingFix) {
   if (!data.findings.length) return;
   const index = logIndex(project);
   index(policy?.baselineLog);
   index(policy?.qualityLog);
-  for (const round of state.rounds) {
+  for (const round of state?.rounds || []) {
     for (const gate of [round.regression_gate, ...round.regression_gate_attempts]) {
       // --reuse deliberately references an existing baseline, verification or round run.
       if (!gate?.reused_from) index(gate?.run?.log);
     }
   }
-  for (const log of findingLogs(project, data)) {
+  for (const log of findingLogs(project, data, pendingFix)) {
     if (index(log)) errors.push(`每项实现和验证必须使用独立运行的日志，发现重复引用：${log}`);
   }
 }

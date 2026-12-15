@@ -698,6 +698,15 @@ function convergenceReasons(state, config, data, target, options = {}) {
     }
   }
 
+  // Re-adjudication can clear a finding's tests without retiring its round gate.
+  const batchStatuses = new Map((state.adjacent_registry || []).map(entry => [entry.round, "pending"]));
+  for (const { round, adjacent_batch } of state.rounds || []) {
+    if (adjacent_batch) batchStatuses.set(round, adjacent_batch.status);
+  }
+  for (const [round, status] of batchStatuses) {
+    if (status !== "pass") reasons.push(`round ${round} 相邻测试批量验证尚未通过（${status}）`);
+  }
+
   const cov = coverage(data);
   if (cov.adjusted === null) {
     if (!options.ackEmptyCoverage) {
