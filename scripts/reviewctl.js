@@ -1346,7 +1346,7 @@ function commandRecordImplementation(flags) {
     optimistic.formal_commit = commit;
     optimistic.updated_at = now();
   } else if (optimistic && optimistic.status === "promote_pending_commit" && status !== "fixed") {
-    fail(`${id}: optimistic candidate 已提升到暂存区；必须作为 fixed 正式提交，或先人工还原暂存差异并记录阻塞`);
+    fail(`${id}: optimistic candidate 已提升到暂存区；正式提交后登记 fixed。放弃时仅还原本次候选在工作区和暂存区的改动，保留用户文件，先 optimistic-discard --id ${id} 再登记阻塞`);
   }
   if (["blocked", "cannot_fix"].includes(status)) {
     finding.unresolved = true;
@@ -1688,6 +1688,17 @@ function earlyConvergence(state, config) {
     completed.slice(-config.clean_rounds).every((round) => round.new_in_scope_p0p1p2 === 0);
 }
 
+function canReportUnpassedGate(state, config, data, round) {
+  if (!state.final_audit.reentry_pending || !round) return false;
+  const audit = lastAudit(state);
+  if (audit?.status !== "complete" || audit.round !== round.round) return false;
+  const findings = auditFindingsFor(data, audit);
+  if (auditReentryTarget(state, config, findings) !== "report" || !findings.some(item => item.decision === "accepted")) return false;
+  // A failed full moves to history on re-entry. Missing evidence alone cannot justify an exit.
+  const full = round.regression_gate ?? round.regression_gate_attempts.at(-1);
+  return [full, round.adjacent_batch].some(gate => ["fail", "inconclusive"].includes(gate?.status));
+}
+
 function roundDecisionHint(project, config, state, data) {
   let target;
   if (state.final_audit.reentry_pending) {
@@ -1700,6 +1711,14 @@ function roundDecisionHint(project, config, state, data) {
   const round = roundEntry(state, state.current_round);
   const aggregate = state.final_audit.preflight_batches.find((item) => item.attempt === state.final_audit_attempt + 1);
   if (round?.gate_failure_pending) return "advance --to adjudication，登记失败候选并裁决";
+  const planned = testPolicy.roundAdjacentPaths(state, state.current_round);
+  const batch = round?.adjacent_batch;
+  const needsBatch = planned.length && (JSON.stringify(batch?.test_paths) !== JSON.stringify(planned) ||
+    (batch.status === "pass" && batch.tested_commit !== state.current_head));
+  if (target === "report" && canReportUnpassedGate(state, config, data, round)) {
+    if (needsBatch) return "登记本轮相邻批测";
+    return "advance --to report，保留未通过的门禁，运行 reviewctl finalize --status incomplete";
+  }
   if ([round?.regression_gate, round?.adjacent_batch, aggregate].some((gate) => ["fail", "inconclusive"].includes(gate?.status))) {
     return "检查未通过的门禁，重测或 advance --to adjudication";
   }
@@ -1708,11 +1727,7 @@ function roundDecisionHint(project, config, state, data) {
     hints.push(state.last_full_run && state.last_full_run.tested_commit === state.current_head
       ? "确认运行输入未变后优先尝试 record-round-regression --reuse" : "登记本轮 full 回归");
   }
-  const planned = testPolicy.roundAdjacentPaths(state, state.current_round);
-  if (planned.length && (round?.adjacent_batch?.status !== "pass" || round.adjacent_batch.tested_commit !== state.current_head ||
-      JSON.stringify(round.adjacent_batch.test_paths) !== JSON.stringify(planned))) {
-    hints.push("核对本轮相邻批测");
-  }
+  if (needsBatch) hints.push("核对本轮相邻批测");
   if (target === "final_audit" && aggregate?.status !== "pass" && testPolicy.adjacentTestPaths(state, project).length) hints.push("核对终审前聚合批测");
   hints.push(`门禁通过后 advance --to ${target}`);
   return hints.join("，");
@@ -1757,7 +1772,8 @@ function commandAdvance(flags) {
   if (!archive && from === "round_decision" && target !== "adjudication") {
     const round = roundEntry(state, state.current_round);
     if (round?.gate_failure_pending) fail("全历史相邻测试或轮末门禁失败，先 advance --to adjudication 登记失败候选并裁决");
-    if (baselinePolicy.policy?.tieringMode === "progressive") {
+    const incompleteOnly = target === "report" && canReportUnpassedGate(state, config, data, round);
+    if (!incompleteOnly && baselinePolicy.policy?.tieringMode === "progressive") {
       if (round?.regression_gate?.status !== "pass" || !state.last_full_run) {
         fail("必须先通过当前 HEAD 的轮末 full regression gate");
       }
@@ -1769,7 +1785,8 @@ function commandAdvance(flags) {
       finding.verification === "pass" && (finding.adjacent_tests || []).length > 0 &&
       finding.adjacent_status !== "pass"
     );
-    if (batchStatus === "fail" || (batchStatus === "inconclusive" ? !allowInconclusive : pendingAdjacent)) {
+    const batchBlocked = batchStatus === "inconclusive" ? !allowInconclusive : batchStatus === "fail" || pendingAdjacent;
+    if (!incompleteOnly && batchBlocked) {
       fail("本轮相邻测试批测未通过；必须先处理失败/阻塞项，不能开始下一轮或终审");
     }
     const roundErrors = [];
@@ -1978,13 +1995,15 @@ function commandAdvance(flags) {
     const audit = lastAudit(state);
     if (!audit || audit.status !== "complete") fail("最终审计未完成");
     assertAuditCount(data, audit, "终审 finding 尚未全部记录");
-    const next = auditReentryTarget(state, config, auditFindingsFor(data, audit));
+    const findings = auditFindingsFor(data, audit);
+    const next = auditReentryTarget(state, config, findings);
     if (next === "final_audit") fail("补评已完成，必须先 advance --to final_audit 重新终审");
     if (next === "review") {
       fail("终审新 accepted finding 修复后必须开新的常规评审轮并重新终审");
     }
     state.final_audit.reentry_pending = false;
-    event(state, "report", "运行 reviewctl finalize --status ...");
+    event(state, "report", findings.some(item => item.decision === "accepted")
+      ? "补评或重审预算已耗尽，运行 reviewctl finalize --status incomplete" : "运行 reviewctl finalize --status ...");
   } else {
     fail(`未实现的转移：${from} -> ${target}`);
   }

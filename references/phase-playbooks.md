@@ -243,7 +243,7 @@ reviewctl optimistic-promote --id ID
 
 提升成功后补丁进入主工作树和暂存区，`promotion_head` 记录集成起点。按 §3.1 在集成后的代码上运行正式 GREEN 和质量门禁，执行 `guard-commit`、提交，再由独立代理验证正式提交。候选预检日志只对应候选 tree。
 
-完成或放弃时用 `optimistic-discard --id ID` 清理 worktree。重复清理已标记 `discarded` 的记录不会触碰原路径。仓库或分支不符、已登记的 HEAD 改变、存在未提交或未跟踪文件时保留现场。未初始化的子模块目录中也可能有 Git 状态未显示的文件，清理前须保留这些文件。Git 忽略的文件也会阻止清理，唯一例外是本次已登记且内容与归档完全一致的原始日志。核对归属，保留用户文件和未归档日志，移出需保留的文件后再重试，不要强制删除。
+完成或放弃时用 `optimistic-discard --id ID` 清理 worktree。提升后正式门禁失败且决定放弃时，先核对 `promotion_head`，仅还原主工作树和暂存区中的候选改动，保留用户改动。确认无误再执行 discard，成功后登记 `blocked` 或 `cannot_fix`。discard 只清理候选工作树。重复清理已标记 `discarded` 的记录不会触碰原路径。仓库或分支不符、已登记的 HEAD 改变、存在未提交或未跟踪文件时保留现场。未初始化的子模块目录中也可能有 Git 状态未显示的文件，清理前须保留这些文件。Git 忽略的文件也会阻止清理，唯一例外是本次已登记且内容与归档完全一致的原始日志。核对归属，保留用户文件和未归档日志，移出需保留的文件后再重试，不要强制删除。
 
 ### 3.1 正式修复
 
@@ -355,6 +355,8 @@ reviewctl optimistic-promote --id ID
    补评完成后重新审计，即使补评恰好用完常规轮预算也要执行。递增 attempt，最多共 3 次。若终审 finding 全部 rejected/deferred 且没有新 accepted，可从 `round_decision` 直接 `advance --to report`，不需要为重复报告再开一轮。
 3. 若有新 accepted 且补评前已达 `max_rounds`：不再启动常规评审轮；问题仍按裁决 → 修复 → 独立验证处理，完成后从 `round_decision` 运行 `reviewctl advance --to report`，再 `reviewctl finalize --status incomplete`，并标注“已修复验证、但缺少独立互补评审轮复核”的项及未修复项。终审后新增的相邻测试走重开轮次的批测，无须补进过去的审计记录。
 4. 第 3 次尝试仍发现需修复的问题：同样处理并报告 INCOMPLETE，不再进行第 4 次审计。
+
+仅在第 3、4 项中，本次终审仍有 accepted 且已无补评或重审预算时，轮末 full 或本轮相邻批测未通过也可收尾。按 §5.3 登记实际结果，`fail` 须先回裁决、补记失败候选并重新关轮。保留失败或阻塞记录和原始日志，相邻计划非空时仍须登记批测。无需反复重测，运行 `advance --to report` 后只能 `finalize --status incomplete`。
 
 关键规则：所有 finding 必须写在指定证据文件；不得问"是否还有其他问题"或依赖对话记忆；第二阶段只复核，不重复第一阶段已列出的 finding。
 

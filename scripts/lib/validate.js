@@ -896,15 +896,25 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
     warnings.push("baseline.md 仍有 [TODO]");
   }
   for (const round of state.rounds) {
+    // Failed runs move to history as soon as adjudication reopens the round.
+    for (const gate of round.regression_gate_attempts) {
+      if (gate.status !== "fail") continue;
+      testPolicy.validateRoundRegression(project, { round: round.round, regression_gate: gate }, errors,
+        { requireCurrentHead: false, baseline });
+    }
     if (round.status === "completed") {
       validateRoundCandidates(project, round, data, errors, state.current_round);
       const atDecision = round.round === state.current_round && state.current_phase === "round_decision";
-      if (baselinePolicy?.tieringMode === "progressive" && (!atDecision || round.regression_gate)) {
+      const incompleteReentry = state.current_phase === "report" && round.round === state.current_round &&
+        currentAudit?.round === round.round && (state.rounds_consumed >= config.max_rounds || state.final_audit_attempt >= 3) &&
+        data.findings.some(item => item.source === "final-audit" && item.audit_attempt === currentAudit.attempt && item.decision === "accepted");
+      const requirePass = !atDecision && !incompleteReentry;
+      if (baselinePolicy?.tieringMode === "progressive" && (requirePass || round.regression_gate)) {
         // A failed run remains evidence for adjudication when HEAD advances.
         const requireCurrentHead = atDecision && round.regression_gate.status === "pass" &&
           !(archivedAudit && round.regression_gate.tested_commit === startedHead);
         testPolicy.validateRoundRegression(project, round, errors, { requireCurrentHead, baseline, failedAuditHead });
-        if (!atDecision && round.regression_gate?.status !== "pass") errors.push(`round ${round.round}: 历史轮次缺少通过的 full regression gate`);
+        if (requirePass && round.regression_gate?.status !== "pass") errors.push(`round ${round.round}: 历史轮次缺少通过的 full regression gate`);
       }
       if (round.round !== state.current_round || !["verification", "round_decision"].includes(batchState.current_phase)) {
         testPolicy.validateAdjacentBatch(project, round, batchState, data, errors, baselinePolicy, batches);

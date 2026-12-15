@@ -74,6 +74,23 @@ try {
     assert.equal(git(dir, ["show", ":source.js"]), repair);
     assert.equal(fs.readFileSync(path.join(dir, "source.js"), "utf8"), both);
   });
+  test("an index-only user version blocks even a disjoint repair in the same file", (dir, state) => {
+    const draft = original.replace("user() { return 1", "user() { return 3");
+    write(dir, "source.js", draft);
+    captureStagedBaseline(dir, state);
+    assert.equal(git(dir, ["show", ":source.js"]), user);
+    // Simulate the old split: only the repair is staged, and the draft survives.
+    write(dir, "source.js", repair);
+    git(dir, ["add", "source.js"]);
+    write(dir, "source.js", draft.replace("repair() { return 1", "repair() { return 2"));
+    blocked(dir, state, /暂存区与工作区版本不同/);
+  });
+  test("unstaged edits in another file do not block a safe split", (dir, state) => {
+    write(dir, "other.js", "module.exports = 3;\n");
+    captureStagedBaseline(dir, state);
+    stageRepair(dir);
+    assert.deepEqual(guard(dir, state), []);
+  });
   test("staged tree read failure blocks the repair commit", (dir, state) => {
     stageRepair(dir);
     const originalSafeIndexTree = testPolicy.safeIndexTree;

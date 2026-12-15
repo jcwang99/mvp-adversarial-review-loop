@@ -2165,6 +2165,9 @@ test("a failed progressive full gate reopens adjudication and preserves its atte
     expected_test_count_delta: 0, expected_skipped_count_delta: 0, log,
   } }));
   run(project, ["record-round-regression", "--status", "fail", "--evidence", ".review-evidence/round-1/full-suite-failed.json"]);
+  testPolicyFixtures.git(project, ["commit", "--amend", "-qm", "reword initial commit"]);
+  assert.equal(testPolicy.gitTree(project, "HEAD"), tree);
+  run(project, ["validate"]);
   write(project, "README.md", "Updated by the project owner.\n");
   testPolicyFixtures.git(project, ["commit", "-qm", "update README", "--", "README.md"]);
   run(project, ["advance", "--to", "review"], { expectFail: true });
@@ -2173,6 +2176,10 @@ test("a failed progressive full gate reopens adjudication and preserves its atte
   assert.equal(state.current_phase, "adjudication");
   assert.equal(state.rounds[0].regression_gate, null);
   assert.equal(state.rounds[0].regression_gate_attempts.length, 1);
+  const logPath = path.join(project, log);
+  fs.renameSync(logPath, logPath + ".saved");
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /regression log 不存在/);
+  fs.renameSync(logPath + ".saved", logPath);
   const inbox = ["new-inbox", "--round", "1", "--role", "FUNC", "--temp-id", "FUNC-002"];
   run(project, ["new-inbox", "--round", "1", "--role", "OPS", "--temp-id", "OPS-002"], { expectFail: true });
   assert.equal(run(project, inbox).trim(), ".review-evidence/round-1/inbox/functionality/FUNC-002");
@@ -2189,6 +2196,12 @@ test("a failed progressive full gate reopens adjudication and preserves its atte
   run(project, inbox, { expectFail: true });
   const stale = run(project, ["record-round-regression", "--status", "pass", "--evidence", ".review-evidence/round-1/full-suite-failed.json"], { expectFail: true });
   assert.match(String(stale.stderr), /当前 HEAD/);
+
+  fs.appendFileSync(logPath, "\n");
+  fs.appendFileSync(path.join(project, closed.regression_gate_attempts[0].evidence_file), "\n");
+  const damaged = run(project, ["validate"], { expectFail: true });
+  assert.match(String(damaged.stderr), /fail regression log hash 不匹配/);
+  assert.match(String(damaged.stderr), /regression evidence 文件哈希不匹配/);
 });
 
 test("authorize records the user decision", () => {
@@ -3213,6 +3226,90 @@ test("audit reentry with an inconclusive adjacent batch can only report incomple
   }
   assert.match(run(project, ["finalize", "--status", "incomplete"]), /round 2.*相邻测试.*inconclusive/);
 });
+
+for (const gate of ["blocked full", "failed full", "blocked adjacent", "failed adjacent"]) {
+  test(`exhausted audit reentry preserves ${gate} and only permits incomplete`, () => {
+    const project = makeProject();
+    const cli = (...args) => run(project, args);
+    const head = () => testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+    const state = () => JSON.parse(cli("status", "--json")).state;
+    const dir = ".review-evidence/round-2";
+    init(project, 2);
+    const baseline = path.join(project, ".review-evidence/baseline.md");
+    fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8").replace("Tiering mode: default", "Tiering mode: progressive"));
+    const suite = testPolicyFixtures.fullSuite(project, ".review-evidence", testPolicy.gitTree(project, "HEAD"), ".review-evidence/baseline-full.log");
+    writeJson(project, ".review-evidence/baseline-full.json", { full_suite: { ...suite, tested_commit: head() } });
+    for (const round of [1, 2]) {
+      startAdjudication(project, round);
+      cli("advance", "--to", "round_decision");
+      cli("record-round-regression", "--reuse");
+    }
+    cli("advance", "--to", "final_audit");
+    const audit = dir + "/final-audit/attempt-1";
+    write(project, audit + "/blind-scan.md", "review_status: complete\nOne issue.\n");
+    testPolicyFixtures.writeAuditEvidence(project, audit, "pass", 1);
+    cli("record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "1", "--auditor", "auditor");
+    cli("advance", "--to", "adjudication");
+    const id = "R2-F001-FUNC";
+    const evidence = dir + "/" + id;
+    write(project, evidence + "/counterexample.md", "Manual example\n");
+    write(project, evidence + "/manual-steps.md", "Exercise the example.\n");
+    write(project, evidence + "/replay-review.md", "**Status**: reproduced\n");
+    write(project, evidence + "/adjudication.md", "**Status**: accepted\n");
+    cli("record-finding", "--id", id, "--role", "FUNC", "--original-id", "FA-001", "--source", "final-audit",
+      "--audit-attempt", "1", "--severity", "P2", "--decision", "accepted", "--reproduced", "true",
+      "--reproduction-status", "reproduced", "--change-origin", "pre-existing");
+    cli("advance", "--to", "repair");
+    write(project, evidence + "/implementation-result.md", "Manual RED and GREEN checks\n");
+    const log = dir + "/failed.log";
+    if (gate.endsWith("adjacent")) {
+      cli("record-implementation", "--id", id, "--status", "already_fixed", "--manual");
+      cli("advance", "--to", "verification");
+      write(project, evidence + "/verification-result.md", "Manual verification\n**Final Verdict**: pass\n");
+      const file = "tests/review/verifications/r2_f001_func_adjacent_edge.test.js";
+      write(project, file, "// adjacent fixture\n");
+      cli("record-verification", "--id", id, "--status", "pass", "--adjacent-test", file, "--adjacent-reason", "One edge case");
+      cli("advance", "--to", "round_decision");
+      cli("record-round-regression", "--reuse");
+      assertCommandFails(project, ["advance", "--to", "report"]);
+      const { command } = JSON.parse(cli("adjacent-plan", "--scope", "round"));
+      write(project, log, `COMMAND=${command}\nEXIT_CODE=1\n`);
+      const result = gate === "failed adjacent"
+        ? ["--status", "fail", "--test-count", "1", "--failed-count", "1", "--failed-finding", id]
+        : ["--status", "inconclusive", "--test-count", "0", "--failed-count", "0", "--reason", "Runner unavailable"];
+      cli("record-adjacent-batch", "--command", command, "--log", log, "--tested-commit", head(),
+        "--tree-hash", testPolicy.gitTree(project, "HEAD"), "--exit-status", "1", ...result);
+    } else {
+      cli("record-implementation", "--id", id, "--status", "cannot_fix", "--reason", "Service unavailable");
+      cli("advance", "--to", "round_decision");
+      assertCommandFails(project, ["advance", "--to", "report"]);
+      if (gate === "blocked full") {
+        cli("record-round-regression", "--status", "inconclusive", "--reason", "Service unavailable");
+      } else {
+        const tree = testPolicy.gitTree(project, "HEAD");
+        write(project, log, "COMMAND=node --test\nEXIT_CODE=1\n");
+        writeJson(project, dir + "/failed.json", { full_suite: { ...suite, status: "fail", exit_status: 1, log,
+          tree_hash_before: tree, tree_hash_after: tree, tested_commit: head(), test_counts: { total: 1, passed: 0, failed: 1, skipped: 0 } } });
+        cli("record-round-regression", "--status", "fail", "--evidence", dir + "/failed.json");
+      }
+    }
+    if (gate.startsWith("failed")) {
+      assertCommandFails(project, ["advance", "--to", "report"]);
+      cli("advance", "--to", "adjudication");
+      cli("new-inbox", "--round", "2", "--role", "FUNC", "--temp-id", "FUNC-003");
+      addCandidate(project, 2, "FUNC-003");
+      writeJson(project, dir + "/screening.json", [{ original_id: "FUNC-003", disposition: "duplicate", canonical_id: id, reason: "Same issue on replay" }]);
+      cli("advance", "--to", "round_decision");
+    }
+    const before = state();
+    assert.match(before.next_action, /advance --to report.*incomplete/);
+    assert.match(cli("advance", "--to", "report"), /finalize --status incomplete/);
+    cli("validate");
+    for (const status of ["converged", "converged_with_manual_merge"]) assertCommandFails(project, ["finalize", "--status", status]);
+    assert.match(cli("finalize", "--status", "incomplete"), /accepted finding.*预算/);
+    assert.deepStrictEqual(state().rounds, before.rounds);
+  });
+}
 
 test("final audit reopens the same round for two repairs before adjacent batching", () => {
   const project = makeProject();

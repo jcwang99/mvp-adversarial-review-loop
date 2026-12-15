@@ -816,7 +816,9 @@ function validateRoundRegression(project, round, errors, { requireCurrentHead = 
   }
   if ((gate.status !== "inconclusive" || gate.run.tested_commit) && gate.run.tested_commit !== gate.tested_commit) errors.push(`round ${round.round}: regression gate tested_commit 不一致`);
   if (gate.status !== "inconclusive" || gate.run.tested_commit) {
-    validateTestedCommit(baseline.git ?? commitChecks(project), gate.tested_commit, gate.tree_hash, `round ${round.round}: regression gate`, errors, failedAuditHead);
+    // A recorded failure still documents the original commit after an amend.
+    const historicalCommit = gate.status === "fail" && !requireCurrentHead ? gate.tested_commit : failedAuditHead;
+    validateTestedCommit(baseline.git ?? commitChecks(project), gate.tested_commit, gate.tree_hash, `round ${round.round}: regression gate`, errors, historicalCommit);
     if (requireCurrentHead && gitHead(project) !== gate.tested_commit) errors.push(`round ${round.round}: regression gate 已过期，必须在当前 HEAD 重跑`);
   }
   if (gate.status === "pass") {

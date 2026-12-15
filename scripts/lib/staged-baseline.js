@@ -36,7 +36,13 @@ function captureStagedBaseline(project, state) {
   const files = Object.create(null);
   const paths = git(project, ["diff", "--cached", "--no-renames", "--name-only", "--ignore-submodules=none", "-z", head])
     .split("\0").filter(Boolean);
-  for (const file of paths) files[file] = stagedChange(project, head, file);
+  for (const file of paths) {
+    const change = stagedChange(project, head, file);
+    // A later split can erase the only copy of a staged edit. Check before repair.
+    change.matches_worktree = !git(project, ["--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
+      "--no-renames", "--ignore-submodules=none", "--name-only", "-z", "--", file]);
+    files[file] = change;
+  }
   state.repair_baseline_index = { head, files };
 }
 
@@ -96,6 +102,9 @@ function stagedBaselineConflict(project, file, state) {
       return "HEAD 已变化，无法使用开始修复时的暂存内容基线安全比较";
     }
     const beforeChange = baseline.files[file];
+    if (beforeChange.matches_worktree !== true) {
+      return "开始修复时暂存区与工作区版本不同或无法核对，不能分块替换用户暂存内容";
+    }
     const currentChange = stagedChange(project, baseline.head, file);
     const before = changedRanges(beforeChange);
     const current = changedRanges(currentChange);
