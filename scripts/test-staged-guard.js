@@ -77,7 +77,12 @@ try {
   test("an index-only user version blocks even a disjoint repair in the same file", (dir, state) => {
     const draft = original.replace("user() { return 1", "user() { return 3");
     write(dir, "source.js", draft);
+    write(dir, "other.js", "module.exports = 2;\n");
+    git(dir, ["add", "other.js"]);
     captureStagedBaseline(dir, state);
+    assert.equal(state.repair_baseline_index.files["source.js"].matches_worktree, false);
+    assert.equal(state.repair_baseline_index.files["other.js"].matches_worktree, true);
+    git(dir, ["restore", "--staged", "other.js"]);
     assert.equal(git(dir, ["show", ":source.js"]), user);
     // Simulate the old split: only the repair is staged, and the draft survives.
     write(dir, "source.js", repair);

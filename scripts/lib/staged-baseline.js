@@ -36,12 +36,11 @@ function captureStagedBaseline(project, state) {
   const files = Object.create(null);
   const paths = git(project, ["diff", "--cached", "--no-renames", "--name-only", "--ignore-submodules=none", "-z", head])
     .split("\0").filter(Boolean);
+  // Check once for index-only edits before any staged hunks are split.
+  const unstaged = paths.length && new Set(git(project, ["--no-optional-locks", "diff", "--no-ext-diff",
+    "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"]).split("\0"));
   for (const file of paths) {
-    const change = stagedChange(project, head, file);
-    // A later split can erase the only copy of a staged edit. Check before repair.
-    change.matches_worktree = !git(project, ["--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
-      "--no-renames", "--ignore-submodules=none", "--name-only", "-z", "--", file]);
-    files[file] = change;
+    files[file] = { ...stagedChange(project, head, file), matches_worktree: !unstaged.has(file) };
   }
   state.repair_baseline_index = { head, files };
 }
