@@ -118,6 +118,32 @@ test("aggregate evidence rejects stale HEAD, changed tests, mismatched command a
   assert.throws(() => p.record({ ...run, command: "node --test tests/review/verifications" }), /精确运行/);
 });
 
+for (const scope of ["round", "all"]) {
+  test("adjacent " + scope + " cannot overwrite its own raw log with the generated report", (t) => {
+    const p = project(t);
+    const plan = p.plan(scope);
+    const report = ".review-evidence/round-2/" + (scope === "all" ? "final-audit/attempt-1/" : "") + "adjacent-batch.md";
+    const raw = "COMMAND=" + plan.command + "\nEXIT_CODE=0\n";
+    const record = scope === "all" ? p.record : p.recordRound;
+    const run = { ...plan, log: report, exit: 0, testCount: plan.test_paths.length, failedCount: 0 };
+    assert.throws(() => p.cli("run-logged", "--log", report, "--command", "node --version"), /--log.*adjacent-batch/);
+    assert.equal(fs.existsSync(path.join(p.root, report)), false);
+    p.write(report, raw);
+    const before = p.readState();
+    assert.throws(() => record(run), /--log.*adjacent-batch\.md/);
+    assert.deepEqual(p.readState(), before);
+    assert.equal(fs.readFileSync(path.join(p.root, report), "utf8"), raw);
+    const log = ".review-evidence/independent.log";
+    fs.linkSync(path.join(p.root, report), path.join(p.root, log));
+    assert.throws(() => record({ ...run, log }), /--log/);
+    fs.unlinkSync(path.join(p.root, report));
+    record({ ...run, log });
+    const batch = scope === "all" ? p.readState().final_audit.preflight_batches[0] : p.readState().rounds[1].adjacent_batch;
+    assert.equal(batch.log_sha256, policy.sha256File(path.join(p.root, log)));
+    assert.equal(scope === "all" ? p.errors() : p.roundErrors(2), "");
+  });
+}
+
 test("log command matching is exact and replays preserve the prior log", (t) => {
   const p = project(t);
   const run = p.execute("all");
@@ -199,6 +225,17 @@ test("baseline rejects a directory-only command without exact path substitution"
   const file = path.join(p.root, ".review-evidence/baseline.md");
   fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("node --test {test_paths}", "node --test tests/review/verifications"));
   assert.throws(() => p.cli("adjacent-plan", "--scope", "all"), /test_paths/);
+});
+
+test("adjacent Cargo targets require a path-aware runner", (t) => {
+  const p = project(t);
+  const file = path.join(p.root, ".review-evidence/baseline.md");
+  const baseline = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(file, baseline.replace("node --test {test_paths}", "cargo test --features review --test {test_paths}"));
+  assert.throws(() => p.plan("all"), /cargo.*--test.*目标名/i);
+  fs.writeFileSync(file, baseline.replace("node --test {test_paths}", "node run-adjacent.js {test_paths}"));
+  const plan = p.plan("all");
+  assert.equal(plan.command, "node run-adjacent.js " + plan.test_paths.join(" "));
 });
 
 test("baseline rejects extra paths and shell failure suppression after the placeholder", (t) => {

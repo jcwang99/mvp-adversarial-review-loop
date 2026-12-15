@@ -88,8 +88,8 @@ function run(project, args, { expectFail = false } = {}) {
         tested_tree_hash: testPolicyFixtures.git(project, ["rev-parse", "HEAD^{tree}"]),
         test_path: path.relative(project, testPath).replace(/\\/g, "/"),
         test_sha256: testPolicy.sha256GitFile(project, commit, path.relative(project, testPath).replace(/\\/g, "/")),
-        command: "node --test reproduction",
-        exit_status: 0,
+        command: testCandidate === "manual-steps.md" ? "manual" : "node --test reproduction",
+        exit_status: testCandidate === "manual-steps.md" ? null : 0,
       };
       write(project, `${evidence}/replay-review.md`, `# Replay Review\n\n**Status**: reproduced\n\n## Reviewctl Replay Evidence\n\n\`\`\`json\n${JSON.stringify(replayEvidence, null, 2)}\n\`\`\`\n`);
     }
@@ -242,7 +242,6 @@ function setupAcceptedFinding(project, { id, role, original, severity, slug }) {
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
   addCandidate(project, 1, original, severity);
-  run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "1"]);
   run(project, ["advance", "--to", "adjudication"]);
   const evidence = `.review-evidence/round-1/${id}`;
   write(project, `${evidence}/counterexample.md`, "# Counterexample\n");
@@ -267,7 +266,6 @@ function setupDeferredFinding(project, { id = "R1-F001-PERF", role = "PERF", ori
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
   addCandidate(project, 1, original, severity);
-  run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", severity === "P3" ? "0" : "1"]);
   run(project, ["advance", "--to", "adjudication"]);
   const evidence = `.review-evidence/round-1/${id}`;
   write(project, `${evidence}/counterexample.md`, "# Counterexample\n");
@@ -289,7 +287,6 @@ function setupDeferredFinding(project, { id = "R1-F001-PERF", role = "PERF", ori
 function startAdjudication(project, round) {
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, round);
-  run(project, ["record-round", "--round", String(round), "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
 }
 
@@ -298,7 +295,6 @@ function setupTwoCleanRounds(project) {
   for (const round of [1, 2]) {
     run(project, ["advance", "--to", "review"]);
     addRoundHandoffs(project, round);
-    run(project, ["record-round", "--round", String(round), "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
     run(project, ["advance", "--to", "adjudication"]);
     run(project, ["advance", "--to", "round_decision"]);
   }
@@ -366,6 +362,8 @@ test("validate rejects replay evidence when its reproduction file hash changes",
   run(project, ["validate"]);
   fs.writeFileSync(report, original.replace('"exit_status": 0', '"exit_status": null'));
   assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /退出码/);
+  fs.writeFileSync(report, original.replace('"exit_status": 0', '"exit_status": null').replace('"node --test reproduction"', '"manual"'));
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /manual-steps/);
   fs.writeFileSync(report, original);
   write(project, `${evidence}/reproduce.test.js`, "// altered after replay\n");
   const result = run(project, ["validate"], { expectFail: true });
@@ -406,7 +404,6 @@ test("FUNC-001 blocks omitted candidates at the regular round boundary", () => {
   addRoundHandoffs(project, 1);
   addCandidate(project, 1, "FUNC-001");
   addCandidate(project, 1, "FUNC-002");
-  run(project, ["record-round", "--round", "1", "--raw", "2", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   recordRejectedCandidate(project, 1, 1, ["FUNC-001"]);
   const failure = run(project, ["advance", "--to", "round_decision"], { expectFail: true });
@@ -568,7 +565,6 @@ test("OPS-001 permits adjudicated rejected candidate deletion but rejects lost p
   handoff.findings[0].reproduction_file = candidate;
   writeJson(project, `${inbox}/handoff.json`, handoff);
   write(project, candidate, "// candidate\n");
-  run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   const id = recordRejectedCandidate(project, 1, 1, ["FUNC-001"]);
   fs.unlinkSync(path.join(project, candidate));
@@ -588,7 +584,10 @@ test("FUNC-002 preserves the repair limit through re-adjudication", () => {
   write(project, `${evidence}/verification-result.md`, "# Manual verification\n**Final Verdict**: fail\n");
   run(project, ["advance", "--to", "repair"]);
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt) run(project, ["advance", "--to", "repair"]);
+    if (attempt) {
+      run(project, ["advance", "--to", "repair", "--finding", "R1-F999-FUNC"], { expectFail: true });
+      run(project, ["advance", "--to", "repair", "--finding", id]);
+    }
     run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
     run(project, ["advance", "--to", "verification"]);
     run(project, ["record-verification", "--id", id, "--status", "fail"]);
@@ -635,7 +634,10 @@ test("FUNC-002 skips exhausted findings when selecting the next repair", () => {
   write(project, `${evidence}/verification-result.md`, "# Manual verification\n**Final Verdict**: fail\n");
   run(project, ["advance", "--to", "repair"]);
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt) run(project, ["advance", "--to", "repair"]);
+    if (attempt) {
+      run(project, ["advance", "--to", "repair", "--finding", "R1-F999-FUNC"], { expectFail: true });
+      run(project, ["advance", "--to", "repair", "--finding", id]);
+    }
     run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
     run(project, ["advance", "--to", "verification"]);
     run(project, ["record-verification", "--id", id, "--status", "fail"]);
@@ -656,7 +658,6 @@ test("FUNC-002 skips exhausted findings when selecting the next repair", () => {
   run(project, ["next-finding"], { expectFail: true });
   run(project, ["mark-unresolved", "--id", id, "--reason", "repair budget exhausted"]);
   run(project, ["advance", "--to", "adjudication"]);
-  run(project, ["record-round", "--round", "1", "--raw", "2", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "2"]);
   run(project, ["advance", "--to", "round_decision"]);
 });
 
@@ -673,6 +674,7 @@ test("init records max_rounds and generated views", () => {
     fs.readFileSync(path.join(project, ".review-evidence/review-config.json"), "utf8")
   );
   assert.equal(config.max_rounds, 3);
+  assert.equal(config.clean_rounds, 2);
   assert.equal(config.confirmed_by_user, true);
   assert.ok(fs.existsSync(path.join(project, ".review-evidence/state.json")));
   assert.ok(fs.existsSync(path.join(project, ".review-evidence/findings.json")));
@@ -800,19 +802,6 @@ test("review to adjudication needs three role handoffs", () => {
   run(project, ["advance", "--to", "review"]);
   run(project, ["advance", "--to", "adjudication"], { expectFail: true });
   addRoundHandoffs(project, 1);
-  run(project, [
-    "record-round",
-    "--round",
-    "1",
-    "--raw",
-    "3",
-    "--duplicates",
-    "0",
-    "--screened",
-    "0",
-    "--new-p0p1p2",
-    "1",
-  ]);
   const file = ".review-evidence/round-1/inbox/security/SEC-001/handoff.json";
   const handoff = JSON.parse(fs.readFileSync(path.join(project, file)));
   writeJson(project, file, { ...handoff, review_status: "blocked" });
@@ -826,19 +815,6 @@ test("accepted finding requires evidence before it is recorded", () => {
   init(project);
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
-  run(project, [
-    "record-round",
-    "--round",
-    "1",
-    "--raw",
-    "1",
-    "--duplicates",
-    "0",
-    "--screened",
-    "0",
-    "--new-p0p1p2",
-    "1",
-  ]);
   run(project, ["advance", "--to", "adjudication"]);
 
   const findingArgs = [
@@ -888,13 +864,12 @@ test("accepted finding requires evidence before it is recorded", () => {
   run(project, ["advance", "--to", "repair"]);
 });
 
-test("adjudication can revise current-round counts after a P3 candidate is upgraded to deferred P2", () => {
+test("round closure counts an upgraded deferred P2 without predeclaring counts", () => {
   const project = makeProject();
   init(project, 2);
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
   addCandidate(project, 1, "FUNC-001", "P3");
-  run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
 
   const evidence = ".review-evidence/round-1/R1-F001-FUNC";
@@ -907,17 +882,12 @@ test("adjudication can revise current-round counts after a P3 candidate is upgra
   findingArgs[findingArgs.indexOf("P3")] = "P2";
   run(project, findingArgs);
 
-  const blockedAdvance = run(project, ["advance", "--to", "round_decision"], { expectFail: true });
-  assert.match(String(blockedAdvance.stderr), /record-round 计数/);
-  const undercount = run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"], { expectFail: true });
-  assert.match(String(undercount.stderr), /小于 findings.json 中的 1/);
-  run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "1"]);
   run(project, ["advance", "--to", "round_decision"]);
   const state = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8"));
   assert.equal(state.current_phase, "round_decision");
   assert.equal(state.rounds[0].new_in_scope_p0p1p2, 1);
-  const completedRoundEdit = run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"], { expectFail: true });
-  assert.match(String(completedRoundEdit.stderr), /只能在 review 或 adjudication/);
+  assert.equal(state.rounds[0].replay_eligible, 1);
+  assert.equal(state.rounds[0].raw_candidates, 1);
   run(project, ["validate"]);
 });
 
@@ -932,12 +902,11 @@ test("prior-round deferred must be reviewed before leaving adjudication", () => 
 
   const missing = run(project, args, { expectFail: true });
   assert.match(String(missing.stderr), /deferred-review/);
+  const before = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json"))).findings[0];
 
-  run(project, [
-    ...args,
-    "--deferred-review-action", "continue",
-    "--deferred-review-reason", "still deferred this round",
-  ]);
+  const review = ["record-deferred-review", "--id", before.id, "--action", "continue"];
+  run(project, review, { expectFail: true });
+  run(project, [...review, "--reason", "still deferred this round"]);
   run(project, ["advance", "--to", "round_decision"]);
 
   const data = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json"), "utf8"));
@@ -946,6 +915,10 @@ test("prior-round deferred must be reviewed before leaving adjudication", () => 
   assert.equal(data.findings[0].deferred_review_action, "continue");
   assert.equal(data.findings[0].deferred_review_round, 2);
   assert.equal(data.findings[0].deferred_review_reason, "still deferred this round");
+  for (const key of ["authorization_receipts", "challenge_result", "verification_attempts", "disposition_plan", "original_ids"]) {
+    assert.deepEqual(data.findings[0][key], before[key]);
+  }
+  run(project, ["advance", "--to", "final_audit"], { expectFail: true });
 });
 
 test("prior-round deferred can be included without duplicating the finding", () => {
@@ -957,14 +930,7 @@ test("prior-round deferred can be included without duplicating the finding", () 
   const before = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json"), "utf8")).findings[0];
   write(project, `${evidence}/adjudication.md`, "# Adjudication\n\n## Decision\n**Status**: accepted\n");
   write(project, "tests/review/reproductions/r1_f001_perf.test.js", "// formal repro\n");
-  run(project, [
-    "record-finding", "--id", "R1-F001-PERF", "--role", "PERF", "--original-id", "PERF-001",
-    "--severity", "P2", "--decision", "accepted", "--reproduced", "true",
-    "--reproduction-status", "reproduced", "--evidence-dir", evidence,
-    "--change-origin", "pre-existing",
-    "--deferred-review-action", "include",
-    "--deferred-review-reason", "now worth fixing this round",
-  ]);
+  run(project, ["record-deferred-review", "--id", before.id, "--action", "include", "--reason", "now worth fixing this round"]);
   run(project, ["advance", "--to", "repair"]);
 
   const data = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json"), "utf8"));
@@ -983,21 +949,21 @@ test("prior-round deferred can be rejected with counter-evidence", () => {
   startAdjudication(project, 2);
 
   write(project, `${evidence}/adjudication.md`, "# Adjudication\n\n## Decision\n**Status**: rejected\n");
-  write(project, `${evidence}/replay-review.md`, "# Replay Review\n\n**Status**: not-reproduced\n");
-  run(project, [
-    "record-finding", "--id", "R1-F001-PERF", "--role", "PERF", "--original-id", "PERF-001",
-    "--severity", "P2", "--decision", "rejected", "--reproduced", "false",
-    "--reproduction-status", "not-reproduced", "--evidence-dir", evidence,
-    "--change-origin", "pre-existing",
-    "--deferred-review-action", "reject",
-    "--deferred-review-reason", "counter-evidence invalidated the claim",
-  ]);
+  const review = ["record-deferred-review", "--id", "R1-F001-PERF", "--action", "reject", "--reason", "new counter-evidence"];
+  assert.match(String(run(project, review, { expectFail: true }).stderr), /not-reproduced/);
+  const replay = `${evidence}/replay-review.md`;
+  write(project, replay, fs.readFileSync(path.join(project, replay), "utf8").replace("Status**: reproduced", "Status**: not-reproduced"));
+  run(project, review);
   run(project, ["advance", "--to", "round_decision"]);
 
   const data = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json"), "utf8"));
   assert.equal(data.findings.length, 1);
   assert.equal(data.findings[0].decision, "rejected");
   assert.equal(data.findings[0].deferred_review_action, "reject");
+  const { state } = JSON.parse(run(project, ["status", "--json"]));
+  assert.equal(state.rounds[0].new_in_scope_p0p1p2, 1);
+  assert.equal(state.rounds[1].replay_eligible, 0);
+  run(project, ["validate"]);
   assert.equal(data.findings[0].deferred_review_round, 2);
 });
 
@@ -1007,19 +973,6 @@ test("full happy path reaches converged", () => {
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
   addCandidate(project, 1, "SEC-001", "P1");
-  run(project, [
-    "record-round",
-    "--round",
-    "1",
-    "--raw",
-    "1",
-    "--duplicates",
-    "0",
-    "--screened",
-    "0",
-    "--new-p0p1p2",
-    "1",
-  ]);
   run(project, ["advance", "--to", "adjudication"]);
 
   const evidence = ".review-evidence/round-1/R1-F001-SEC";
@@ -1139,19 +1092,6 @@ test("full happy path reaches converged", () => {
 
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 2);
-  run(project, [
-    "record-round",
-    "--round",
-    "2",
-    "--raw",
-    "0",
-    "--duplicates",
-    "0",
-    "--screened",
-    "0",
-    "--new-p0p1p2",
-    "0",
-  ]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   run(project, ["advance", "--to", "review"], { expectFail: true });
@@ -1171,7 +1111,6 @@ test("full happy path reaches converged", () => {
   assert.match(String(failedAggregate.stderr), /全历史相邻测试/);
   run(project, ["advance", "--to", "adjudication"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"))).final_audit_attempt, 0);
-  run(project, ["record-round", "--round", "2", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "round_decision"]);
   // Later rounds may change HEAD without invalidating historical verification.
   write(project, "README.md", "later round documentation\n");
@@ -1231,12 +1170,10 @@ test("final audit rejected issue at max_rounds can still converge", () => {
   init(project, 2);
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
-  run(project, ["record-round", "--round", "1", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 2);
-  run(project, ["record-round", "--round", "2", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   run(project, ["advance", "--to", "final_audit"]);
@@ -1315,7 +1252,6 @@ test("blocked finding can advance to the next finding", () => {
   addRoundHandoffs(project, 1);
   addCandidate(project, 1, "SEC-001", "P1");
   addCandidate(project, 1, "FUNC-001");
-  run(project, ["record-round", "--round", "1", "--raw", "2", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "2"]);
   run(project, ["advance", "--to", "adjudication"]);
 
   function addFinding({ id, role, original, severity, slug, challenge }) {
@@ -1337,7 +1273,7 @@ test("blocked finding can advance to the next finding", () => {
 
   addFinding({ id: "R1-F001-SEC", role: "SEC", original: "SEC-001", severity: "P1", slug: "r1_f001_auth", challenge: true });
   addFinding({ id: "R1-F002-FUNC", role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f002_func", challenge: false });
-  run(project, ["advance", "--to", "repair"]);
+  run(project, ["advance", "--to", "repair", "--finding", "R1-F001-SEC"]);
   write(project, ".review-evidence/round-1/R1-F001-SEC/implementation-result.md", "# Implementation Result\n\n## RED Phase\nconfirmed\n\n## GREEN Phase\npass\n\n## Manual Merge Guidance\nconflict\n");
   run(project, [
     "record-implementation", "--id", "R1-F001-SEC", "--status", "prepared",
@@ -1346,7 +1282,8 @@ test("blocked finding can advance to the next finding", () => {
   run(project, [
     "record-verification", "--id", "R1-F001-SEC", "--status", "blocked_by_user_changes",
   ]);
-  run(project, ["next-finding"]);
+  run(project, ["next-finding", "--finding", "R1-F001-SEC"], { expectFail: true });
+  run(project, ["next-finding", "--finding", "R1-F002-FUNC"]);
   const state = JSON.parse(
     fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8")
   );
@@ -1382,13 +1319,12 @@ test("blocked finding can advance to the next finding", () => {
   assert.equal(findingAfter.unresolved, false);
 });
 
-test("manual finding can be repaired and verified without an automated test", () => {
+for (const file of ["src/manual.js", "README.md"]) test(`manual finding can repair and verify ${file} without an automated test`, () => {
   const project = makeProject();
   init(project, 2);
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
   addCandidate(project, 1, "FUNC-001");
-  run(project, ["record-round", "--round", "1", "--raw", "1", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "1"]);
   run(project, ["advance", "--to", "adjudication"]);
 
   const evidence = ".review-evidence/round-1/R1-F001-FUNC";
@@ -1405,8 +1341,12 @@ test("manual finding can be repaired and verified without an automated test", ()
   run(project, ["advance", "--to", "repair"]);
 
   write(project, `${evidence}/implementation-result.md`, "# Implementation Result\n\n## Manual\n\nfixed the flow\n");
-  write(project, "src/manual.js", "module.exports = 1;\n");
-  execFileSync("git", ["add", "src/manual.js"], { cwd: project });
+  write(project, file, file === "README.md" ? "Document the correct button.\n" : "module.exports = 1;\n");
+  execFileSync("git", ["add", file], { cwd: project });
+  testPolicyFixtures.writeGreenEvidence(project, evidence, testPolicyFixtures.git(project, ["write-tree"]));
+  const guard = ["guard-commit", "--finding", "R1-F001-FUNC"];
+  if (file === "README.md") run(project, guard, { expectFail: true });
+  run(project, [...guard, "--manual"]);
   execFileSync("git", ["commit", "-qm", "fix(review): R1-F001-FUNC manual"], { cwd: project });
   const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
   run(project, [
@@ -1415,13 +1355,72 @@ test("manual finding can be repaired and verified without an automated test", ()
   ]);
   run(project, ["advance", "--to", "verification"]);
 
-  write(project, `${evidence}/verification-result.md`, "# Verification Result\n\n## Manual\n\nindependently re-tested\n\n**Final Verdict**: pass\n");
+  write(project, `${evidence}/verification-result.md`, "# Verification Result\n\n## 人工复测\n\nindependently re-tested\n\n**Final Verdict**: pass\n");
   run(project, [
     "record-verification", "--id", "R1-F001-FUNC", "--status", "pass",
     "--adjacent-reason", "manual UI flow has no stable automated adjacent path",
   ]);
   run(project, ["validate"]);
   run(project, ["advance", "--to", "round_decision"]);
+});
+
+test("clean-rounds shortens a quiet tail but requires two rounds and valid configuration", () => {
+  const project = makeProject();
+  const args = ["init", "--max-rounds", "5", "--user-confirmed", "--clean-rounds"];
+  for (const invalid of ["0", "6", "bad"]) run(project, [...args, invalid], { expectFail: true });
+  run(project, [...args, "1"]);
+  testPolicyFixtures.writeBaseline(project);
+  setupDeferredFinding(project);
+  run(project, ["advance", "--to", "final_audit"], { expectFail: true });
+  startAdjudication(project, 2);
+  run(project, ["record-deferred-review", "--id", "R1-F001-PERF", "--action", "continue", "--reason", "still pending"]);
+  assert.match(run(project, ["advance", "--to", "round_decision"]), /advance --to final_audit/);
+  run(project, ["advance", "--to", "final_audit"]);
+  const result = run(project, ["record-audit", "--attempt", "1", "--status", "failed", "--new-issues", "0", "--auditor", "blind"]);
+  assert.match(result, /advance --to report/);
+  run(project, ["advance", "--to", "report"]);
+  write(project, ".review-evidence/screening-log.md", "- Awareness: r2 documentation tip\n");
+  run(project, ["finalize", "--status", "incomplete"]);
+  assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), /## Awareness\s+- Awareness: r2 documentation tip/);
+  const { config } = JSON.parse(run(project, ["status", "--json"]));
+  writeJson(project, ".review-evidence/review-config.json", { ...config, clean_rounds: 2, max_rounds: 4 });
+  const failed = run(project, ["validate", "--json"], { expectFail: true });
+  const diagnostics = JSON.parse(failed.stdout);
+  assert.match(diagnostics.errors.join("\n"), /clean_rounds/);
+  assert.match(diagnostics.errors.join("\n"), /max_rounds/);
+  assert.ok(diagnostics.coverage && Array.isArray(diagnostics.warnings));
+  write(project, ".review-evidence/state.json", "{");
+  const broken = run(project, ["validate", "--json"], { expectFail: true });
+  assert.match(JSON.parse(broken.stdout).errors.join(" "), /state.json/);
+});
+
+test("a completed verification selects the requested next repair without skipping an open verification", () => {
+  const project = makeProject();
+  init(project);
+  const first = "R1-F001-FUNC";
+  const evidence = setupAcceptedFinding(project, { id: first, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_first" });
+  for (const n of [2, 3]) {
+    const id = `R1-F00${n}-FUNC`;
+    const original = `FUNC-00${n}`;
+    addCandidate(project, 1, original);
+    const dir = `.review-evidence/round-1/${id}`;
+    for (const file of ["adjudication.md", "counterexample.md", "replay-review.md", "reproduce.test.js"]) {
+      write(project, `${dir}/${file}`, fs.readFileSync(path.join(project, evidence, file), "utf8"));
+    }
+    write(project, `tests/review/reproductions/r1_f00${n}_extra.test.js`, "// reproduction\n");
+    run(project, ["record-finding", "--id", id, "--role", "FUNC", "--original-id", original, "--severity", "P2",
+      "--decision", "accepted", "--reproduced", "true", "--reproduction-status", "reproduced", "--change-origin", "pre-existing"]);
+  }
+  run(project, ["advance", "--to", "repair", "--finding", first]);
+  write(project, `${evidence}/implementation-result.md`, "# Manual implementation\nRED GREEN\n");
+  run(project, ["record-implementation", "--id", first, "--status", "already_fixed", "--manual"]);
+  run(project, ["advance", "--to", "verification"]);
+  const select = ["advance", "--to", "repair", "--finding", "R1-F003-FUNC"];
+  run(project, select, { expectFail: true });
+  write(project, `${evidence}/verification-result.md`, "# Manual review\n**Final Verdict**: pass\n");
+  run(project, ["record-verification", "--id", first, "--status", "pass", "--adjacent-reason", "manual fixture"]);
+  run(project, select);
+  assert.equal(JSON.parse(run(project, ["status", "--json"])).state.active_finding, "R1-F003-FUNC");
 });
 
 test("max_rounds cannot be changed after init", () => {
@@ -1442,7 +1441,6 @@ test("progressive mode requires a current-HEAD full regression gate before leavi
   fs.writeFileSync(baseline, baselineText);
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
-  run(project, ["record-round", "--round", "1", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   const missing = run(project, ["advance", "--to", "review"], { expectFail: true });
@@ -1465,9 +1463,9 @@ test("progressive mode requires a current-HEAD full regression gate before leavi
   assert.equal(state.current_phase, "review");
   assert.equal(state.rounds[0].regression_gate.status, "pass");
   addRoundHandoffs(project, 2);
-  run(project, ["record-round", "--round", "2", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
+  assert.match(run(project, ["status"]), /record-round-regression --reuse/);
   run(project, ["record-round-regression", "--reuse"]);
   run(project, ["advance", "--to", "final_audit"]);
 });
@@ -1519,7 +1517,6 @@ test("progressive round reuse binds the original baseline run and refuses change
   for (const round of [1, 2]) {
     run(project, ["advance", "--to", "review"]);
     addRoundHandoffs(project, round);
-    run(project, ["record-round", "--round", String(round), "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
     run(project, ["advance", "--to", "adjudication"]);
     run(project, ["advance", "--to", "round_decision"]);
     run(project, ["validate"]);
@@ -1663,6 +1660,12 @@ test("scaled fast profiles require retained and uncovered semantics", () => {
   write(project, report, `## Reviewctl GREEN Evidence\n\n\`\`\`json\n${JSON.stringify(evidence, null, 2)}\n\`\`\`\n`);
   parsed = testPolicy.parseImplementationEvidence(project, reportPath, tree, { finding: { severity: "P2" } });
   assert.deepEqual(parsed.errors, []);
+  const errors = testPolicy.validateFastRun(project, {
+    ...evidence.fast_suite, command: "wrong", workspace_clean_before: false, tree_hash_after: "a".repeat(40),
+  }, parsed.policy, "GREEN fast evidence", tree).join("\n");
+  assert.match(errors, /node --test --test-name-pattern=fast.*wrong/);
+  assert.ok(errors.includes(tree) && errors.includes("tree_hash_after=" + "a".repeat(40)));
+  assert.match(errors, /workspace_clean_before.*true.*false/);
 });
 
 test("all tiers require long-test inventory and full runs bind original runtime scale", () => {
@@ -1732,7 +1735,6 @@ test("a failed progressive full gate reopens adjudication and preserves its atte
     .replace("Tiering mode: default", "Tiering mode: progressive"));
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 1);
-  run(project, ["record-round", "--round", "1", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   const commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
@@ -1752,6 +1754,19 @@ test("a failed progressive full gate reopens adjudication and preserves its atte
   assert.equal(state.current_phase, "adjudication");
   assert.equal(state.rounds[0].regression_gate, null);
   assert.equal(state.rounds[0].regression_gate_attempts.length, 1);
+  const inbox = ["new-inbox", "--round", "1", "--role", "FUNC", "--temp-id", "FUNC-002"];
+  run(project, ["new-inbox", "--round", "1", "--role", "OPS", "--temp-id", "OPS-002"], { expectFail: true });
+  assert.equal(run(project, inbox).trim(), ".review-evidence/round-1/inbox/functionality/FUNC-002");
+  addCandidate(project, 1, "FUNC-002");
+  const omitted = run(project, ["advance", "--to", "round_decision"], { expectFail: true });
+  assert.match(String(omitted.stderr), /FUNC-002/);
+  recordRejectedCandidate(project, 1, 1, ["FUNC-002"]);
+  run(project, ["advance", "--to", "round_decision"]);
+  const closed = JSON.parse(run(project, ["status", "--json"])).state.rounds[0];
+  assert.equal(closed.raw_candidates, 1);
+  assert.equal(closed.replay_eligible, 1);
+  assert.equal(closed.new_in_scope_p0p1p2, 0);
+  run(project, inbox, { expectFail: true });
 });
 
 test("authorize records the user decision", () => {
@@ -2291,7 +2306,6 @@ test("re-entered final audit requires its own recorded result", () => {
   for (const round of [1, 2]) {
     run(project, ["advance", "--to", "review"]);
     addRoundHandoffs(project, round);
-    run(project, ["record-round", "--round", String(round), "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
     run(project, ["advance", "--to", "adjudication"]);
     run(project, ["advance", "--to", "round_decision"]);
   }
@@ -2316,7 +2330,6 @@ test("re-entered final audit requires its own recorded result", () => {
   run(project, ["advance", "--to", "round_decision"]);
   run(project, ["advance", "--to", "review"]);
   addRoundHandoffs(project, 3);
-  run(project, ["record-round", "--round", "3", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   run(project, ["advance", "--to", "final_audit"]);
@@ -2356,7 +2369,6 @@ test("accepted final-audit finding can trigger a new round and re-audit", () => 
   for (const round of [1, 2]) {
     run(project, ["advance", "--to", "review"]);
     addRoundHandoffs(project, round);
-    run(project, ["record-round", "--round", String(round), "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
     run(project, ["advance", "--to", "adjudication"]);
     run(project, ["advance", "--to", "round_decision"]);
   }
@@ -2404,7 +2416,6 @@ test("accepted final-audit finding can trigger a new round and re-audit", () => 
   run(project, ["advance", "--to", "review"]);
 
   addRoundHandoffs(project, 3);
-  run(project, ["record-round", "--round", "3", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   const missingReentryBatch = run(project, ["advance", "--to", "final_audit"], { expectFail: true });

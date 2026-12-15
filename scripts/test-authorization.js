@@ -231,7 +231,6 @@ test("audit reconciles its candidate inbox and an explicit adverse overall asses
   for (const round of [1, 2]) {
     if (round === 2) run(project, ["advance", "--to", "review"]);
     roundHandoffs(project, round);
-    run(project, ["record-round", "--round", String(round), "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
     run(project, ["advance", "--to", "adjudication"]);
     run(project, ["advance", "--to", "round_decision"]);
   }
@@ -292,7 +291,6 @@ test("baseline can be drafted but invalid policy cannot bypass a progressive rou
   write(project, file, progressive);
   run(project, ["advance", "--to", "review"]);
   roundHandoffs(project, 1);
-  run(project, ["record-round", "--round", "1", "--raw", "0", "--duplicates", "0", "--screened", "0", "--new-p0p1p2", "0"]);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
   run(project, ["advance", "--to", "review"], /full regression gate/);

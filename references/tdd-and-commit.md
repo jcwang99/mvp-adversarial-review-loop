@@ -84,7 +84,7 @@
    - 没有 RED 证据（自动化失败输出或手工复现记录）不得改实现
 
 2. **GREEN**：实现满足验收断言的最小修复
-   - **只修改项目源代码**（不修改测试文件）
+   - 仅修改实现或存在契约错误的文档，保持测试断言不变。
    - 沿用项目现有抽象和错误处理，避免顺手升级依赖、重排格式或重写不相关模块
    - 修复后按 baseline tiering mode 运行 GREEN：default/full-everywhere 必须运行 full；progressive 普通风险 P2/P3 运行 Fast test command，P0/P1 或 high 风险必须运行 full。
      - finding 正式回归测试必须通过
@@ -160,6 +160,8 @@ git diff --cached --stat
 git diff --cached
 ```
 
+纯 Markdown 修复经确认无法自动化时，`guard-commit --finding ID --manual` 与 `record-implementation --id ID --status fixed --commit SHA --manual` 配套使用。保留非空 `manual-steps.md`，在实现报告 `## Manual` 记录修复前后观察。照常提交 GREEN、质量证据并由独立验证者复测。
+
 `guard-commit` 会拒绝暂存 `.review-evidence/` 或 `tests/review/`，并检查 finding 的 `implementation-result.md`、测试路径和源代码改动。检查秘密、凭据、生成物、日志和大文件没有被暂存。提交信息应包含 finding ID，推荐格式：
 
 ```text
@@ -167,13 +169,13 @@ fix(review): [ID] concise behavior being corrected
 ```
 
 **提交内容必须包含**：
-1. 源代码修复
+1. 源代码修复或文档契约修正
 2. **项目正式测试文件的修改**（已合并 reproduction 测试用例）；若手工 finding 确认无法自动化，使用 `record-implementation --manual`，提交记录中说明原因、引用 manual-steps.md 路径，并列出已尝试的相邻可测路径（如有）
 3. 必要的配置或依赖更新
 
 **tests/review/ 临时目录不提交到本次修复 commit**：
 - 临时测试文件（`tests/review/reproductions/`）保留在工作区，供 verification 阶段使用
-- 修复 commit 只包含源代码和正式测试文件的修改
+- 修复 commit 只包含对应实现、文档及正式测试的修改
 - 收尾按阶段手册 §7.3 清理，保留仍被引用的测试及数据
 
 提交成功后由主代理运行 `reviewctl record-implementation --id [ID] --status fixed --commit [SHA] --test [PATH]`，由脚本更新 `state.json` / `findings.json` 和生成视图。若提交钩子失败，修复钩子报告的问题并重新检查差异；不要绕过钩子。
@@ -195,6 +197,6 @@ fix(review): [ID] concise behavior being corrected
 - **复现测试已复制到项目正式测试文件**；手工 finding 已添加可行的自动化回归测试，或使用 `--manual` 记录无法自动化的理由、已尝试的相邻可测路径、以及修复前后手工执行证据。
 - 修复最小、可读、符合现有契约，且正式测试锁定回归；无法自动化的手工 finding 有明确理由和修复后复测证据。验证阶段产生的相邻测试留在 `tests/review/verifications/`，在轮末批量执行；批测发现的缺陷转为正式 finding 后，其修复回归测试才进入正式测试套件。
 - focused 和 GREEN 门禁的实际结果已记录；GREEN 证据包含命令、退出码、tree hash、workspace clean/run location、测试计数（total/passed/failed/skipped）和日志；失败/跳过没有被隐藏。progressive 的轮末门禁由主代理在 round_decision 单独验收。
-- **提交只包含当前 finding（源代码 + 正式测试文件修改）**，`git diff --check` 通过，用户改动未被覆盖。
+- **提交只包含当前 finding 相关改动**，`git diff --check` 通过，用户改动未被覆盖。
 - commit、测试、反例和 finding ID 已通过 `reviewctl` 写入 `findings.json` / `state.json`。
 - **临时文件 `tests/review/reproductions/` 保留在工作区**（不提交，供 verification 使用）。

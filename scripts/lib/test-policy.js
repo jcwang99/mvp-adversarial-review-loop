@@ -178,6 +178,9 @@ function parseBaselinePolicy(project) {
     errors.push("Adjacent test command 必须以 {test_paths} 结尾，且不得附加其他路径、shell 操作符或吞掉失败的选项");
   }
   if (/tests[/\\]review[/\\]verifications|[*?]/i.test(policy.adjacentCommand)) errors.push("Adjacent test command 不得扫描相邻测试目录或使用通配符；仅使用 {test_paths} 清单");
+  if (/^cargo(?:\.exe)?\s+(?:\+\S+\s+)?test\b.*\s--test\s+\{test_paths\}$/i.test(policy.adjacentCommand)) {
+    errors.push("Adjacent test command: cargo test --test 接受目标名，不接受路径清单；改用按 {test_paths} 精确选择目标的项目适配脚本");
+  }
   return { policy, errors };
 }
 
@@ -201,10 +204,18 @@ function roundAdjacentPaths(state, round) {
   return state.adjacent_registry.filter((entry) => entry.round === round).map((entry) => entry.test_path).sort();
 }
 
+function isAdjacentReportName(file) {
+  return /^adjacent-batch(?:-attempt-\d+)?\.md$/i.test(path.basename(file));
+}
+
 function validateAdjacentLog(project, batch, state) {
   const errors = [];
   const logPath = resolveEvidencePath(project, batch.log, errors, "adjacent batch log");
   if (!logPath) return errors;
+  const report = adjacentReportPath(project, batch.round ?? state.current_round, batch.attempt);
+  if (isAdjacentReportName(logPath) || sameEvidenceFile(project, report, logPath)) {
+    return ["--log 应指向 run-logged 的独立原始日志（如 adjacent.log），不能用 CLI 自动生成的 adjacent-batch.md 或其归档"];
+  }
   if (batch.status === "inconclusive") {
     if (!hasExactCommand(fs.readFileSync(logPath, "utf8"), batch.command)) errors.push("adjacent batch log COMMAND 与展开后的命令不一致");
   } else if (!hasRunMarkers(logPath, batch.command, batch.exit_status)) {
@@ -216,6 +227,11 @@ function validateAdjacentLog(project, batch, state) {
     if (earlier.some((prior) => sameEvidenceFile(project, prior?.log, logPath))) errors.push("终审前聚合必须使用本次独立运行的日志，不能引用轮末或此前终审 attempt 的日志");
   }
   return errors;
+}
+
+function adjacentReportPath(project, round, attempt) {
+  const dir = path.join(project, EVIDENCE, `round-${round}`);
+  return path.join(dir, ...(attempt ? ["final-audit", `attempt-${attempt}`] : []), "adjacent-batch.md");
 }
 
 function validateAdjacentPromotions(project, state, data, errors) {
@@ -327,12 +343,27 @@ function sha256GitFile(project, commit, filename) {
   return crypto.createHash("sha256").update(execFileSync("git", ["show", `${commit}:${filename.replace(/\\/g, "/")}`], { cwd: project })).digest("hex");
 }
 
+function validateRunWorkspace(run, label, expectedTreeHash, errors) {
+  const before = run.tree_hash_before;
+  const after = run.tree_hash_after;
+  if (!isTreeHash(before) || !isTreeHash(after) || before.toLowerCase() !== after.toLowerCase() ||
+      (expectedTreeHash !== null && after.toLowerCase() !== String(expectedTreeHash).toLowerCase())) {
+    errors.push(`${label} tree hash 必须前后一致并匹配 index/commit tree，预期 ${expectedTreeHash ?? "有效 tree"}，tree_hash_before=${before}，tree_hash_after=${after}`);
+  }
+  if (!(run.run_location === "main-workspace" || (typeof run.run_location === "string" && /^worktree:.+/.test(run.run_location.trim())))) {
+    errors.push(`${label} run_location 必须是 main-workspace 或 worktree:<path>`);
+  }
+  for (const key of ["workspace_clean_before", "workspace_clean_after"]) {
+    if (run[key] !== true) errors.push(`${label} ${key} 必须为 true，实际 ${JSON.stringify(run[key])}`);
+  }
+}
+
 function validateFullRun(project, run, policy, label, expectedTreeHash = null) {
   const errors = [];
   if (!run || typeof run !== "object" || Array.isArray(run)) return [`${label} 缺少结构化 full 测试证据`];
   if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
   if (typeof run.command !== "string" || run.command.trim() !== policy.fullCommand.trim()) {
-    errors.push(`${label} command 必须与 baseline Full test command 完全一致`);
+    errors.push(`${label} command 必须与 baseline Full test command 完全一致，预期 ${JSON.stringify(policy.fullCommand)}，实际 ${JSON.stringify(run.command)}`);
   }
   if (/\|\|\s*true|--passWithNoTests/i.test(String(run.command || ""))) {
     errors.push(`${label} command 不得吞掉失败或允许零测试通过`);
@@ -348,21 +379,7 @@ function validateFullRun(project, run, policy, label, expectedTreeHash = null) {
     if (!(typeof run.runtime_scale_evidence === "string" && run.runtime_scale_evidence.trim())) errors.push(`${label} 必须提供 runtime_scale_evidence`);
   }
 
-  if (!isTreeHash(run.tree_hash_before) || !isTreeHash(run.tree_hash_after)) {
-    errors.push(`${label} 必须记录有效的 tree_hash_before 和 tree_hash_after`);
-  } else {
-    if (run.tree_hash_before.toLowerCase() !== run.tree_hash_after.toLowerCase()) errors.push(`${label} 测试前后 tree hash 不一致`);
-    if (expectedTreeHash !== null && run.tree_hash_after.toLowerCase() !== String(expectedTreeHash).toLowerCase()) {
-      errors.push(`${label} tree hash 与被验证的 index/commit tree 不一致`);
-    }
-  }
-
-  if (!(run.run_location === "main-workspace" || (typeof run.run_location === "string" && /^worktree:.+/.test(run.run_location.trim())))) {
-    errors.push(`${label} run_location 必须是 main-workspace 或 worktree:<path>`);
-  }
-  if (run.workspace_clean_before !== true || run.workspace_clean_after !== true) {
-    errors.push(`${label} 必须证明测试前后被测工作区均 clean`);
-  }
+  validateRunWorkspace(run, label, expectedTreeHash, errors);
 
   const counts = run.test_counts;
   if (!counts || !["total", "passed", "failed", "skipped"].every((key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0)) {
@@ -407,26 +424,16 @@ function validateQualityRun(project, run, policy, label, expectedTreeHash = null
   if (!run || typeof run !== "object" || Array.isArray(run)) return [`${label} 缺少结构化代码质量证据`];
   if (policy.qualityResult === "not_applicable") {
     if (run.status !== "not_applicable") errors.push(`${label} status 必须为 not_applicable`);
-    if (run.command !== policy.qualityCommand) errors.push(`${label} command 必须与 baseline Code quality command 完全一致`);
+    if (run.command !== policy.qualityCommand) errors.push(`${label} command 必须与 baseline Code quality command 完全一致，预期 ${JSON.stringify(policy.qualityCommand)}，实际 ${JSON.stringify(run.command)}`);
     if (!(typeof run.reason === "string" && run.reason.trim())) errors.push(`${label} not_applicable 必须说明原因`);
     return errors;
   }
   if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
   if (typeof run.command !== "string" || run.command.trim() !== policy.qualityCommand.trim()) {
-    errors.push(`${label} command 必须与 baseline Code quality command 完全一致`);
+    errors.push(`${label} command 必须与 baseline Code quality command 完全一致，预期 ${JSON.stringify(policy.qualityCommand)}，实际 ${JSON.stringify(run.command)}`);
   }
   if (run.exit_status !== 0) errors.push(`${label} exit_status 必须为数值 0`);
-  if (!isTreeHash(run.tree_hash_before) || !isTreeHash(run.tree_hash_after) || run.tree_hash_before.toLowerCase() !== run.tree_hash_after.toLowerCase()) {
-    errors.push(`${label} tree hash 必须在检查前后稳定`);
-  } else if (expectedTreeHash !== null && run.tree_hash_after.toLowerCase() !== String(expectedTreeHash).toLowerCase()) {
-    errors.push(`${label} tree hash 必须匹配被验证的 index/commit tree`);
-  }
-  if (!(run.run_location === "main-workspace" || (typeof run.run_location === "string" && /^worktree:.+/.test(run.run_location.trim())))) {
-    errors.push(`${label} run_location 必须是 main-workspace 或 worktree:<path>`);
-  }
-  if (run.workspace_clean_before !== true || run.workspace_clean_after !== true) {
-    errors.push(`${label} 必须证明检查前后工作区均 clean`);
-  }
+  validateRunWorkspace(run, label, expectedTreeHash, errors);
   const logPath = resolveEvidencePath(project, run.log, errors, `${label} log`);
   if (logPath && !hasRunMarkers(logPath, policy.qualityCommand, 0, "QUALITY_COMMAND")) {
     errors.push(`${label} log 必须记录唯一、精确的 QUALITY_COMMAND 和 EXIT_CODE=0`);
@@ -438,7 +445,7 @@ function validateFastRun(project, run, policy, label, expectedTreeHash = null) {
   const errors = [];
   if (!run || typeof run !== "object" || Array.isArray(run)) return [`${label} 缺少结构化快速测试证据`];
   if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
-  if (typeof run.command !== "string" || run.command.trim() !== policy.fastCommand.trim()) errors.push(`${label} command 必须与 baseline Fast test command 完全一致`);
+  if (typeof run.command !== "string" || run.command.trim() !== policy.fastCommand.trim()) errors.push(`${label} command 必须与 baseline Fast test command 完全一致，预期 ${JSON.stringify(policy.fastCommand)}，实际 ${JSON.stringify(run.command)}`);
   if (run.fast_profile !== policy.fastProfile) errors.push(`${label} fast_profile 必须与 baseline Fast test profile 一致`);
   if (policy.fastProfile !== "none") {
     if (!(typeof run.scaling_notes === "string" && run.scaling_notes.trim())) errors.push(`${label} 使用缩放 profile 时必须记录 scaling_notes`);
@@ -447,13 +454,7 @@ function validateFastRun(project, run, policy, label, expectedTreeHash = null) {
   }
   if (/\|\|\s*true|--passWithNoTests/i.test(String(run.command || ""))) errors.push(`${label} command 不得吞掉失败或允许零测试通过`);
   if (run.exit_status !== 0) errors.push(`${label} exit_status 必须为数值 0`);
-  if (!isTreeHash(run.tree_hash_before) || !isTreeHash(run.tree_hash_after) || run.tree_hash_before.toLowerCase() !== run.tree_hash_after.toLowerCase()) {
-    errors.push(`${label} 必须记录一致且有效的 tree hash`);
-  } else if (expectedTreeHash && run.tree_hash_after.toLowerCase() !== String(expectedTreeHash).toLowerCase()) {
-    errors.push(`${label} tree hash 与被验证的 index/commit tree 不一致`);
-  }
-  if (!(run.run_location === "main-workspace" || (typeof run.run_location === "string" && /^worktree:.+/.test(run.run_location.trim())))) errors.push(`${label} run_location 无效`);
-  if (run.workspace_clean_before !== true || run.workspace_clean_after !== true) errors.push(`${label} 必须证明测试前后被测工作区均 clean`);
+  validateRunWorkspace(run, label, expectedTreeHash, errors);
   const counts = run.test_counts;
   if (!counts || !["total", "passed", "failed", "skipped"].every((key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0) || counts.passed < 1 || counts.failed !== 0 || counts.passed + counts.failed + counts.skipped !== counts.total) {
     errors.push(`${label} test_counts 必须有效、至少运行一个测试且零失败`);
@@ -504,7 +505,7 @@ function validateAdjacentBatch(project, round, state, data, errors) {
     errors.push(`round ${round.round}: baseline.md 缺少 Adjacent test command`);
     return;
   }
-  const evidencePath = path.join(project, EVIDENCE, `round-${round.round}`, "adjacent-batch.md");
+  const evidencePath = adjacentReportPath(project, round.round);
   if (!fs.existsSync(evidencePath)) {
     errors.push(`round ${round.round}: 缺少 adjacent-batch.md`);
     return;
@@ -675,7 +676,7 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
     return;
   }
   if (batch.round !== state.current_round) errors.push(`final audit attempt ${attempt}: 必须在当前轮结束后执行聚合批测`);
-  const evidencePath = path.join(project, EVIDENCE, `round-${batch.round}`, "final-audit", `attempt-${attempt}`, "adjacent-batch.md");
+  const evidencePath = adjacentReportPath(project, batch.round, attempt);
   if (!fs.existsSync(evidencePath)) errors.push(`final audit attempt ${attempt}: 缺少 adjacent-batch.md`);
   else {
     const parsed = parseJsonSection(fs.readFileSync(evidencePath, "utf8"), "Reviewctl Final Adjacent Batch Evidence", "Reviewctl Final Adjacent Batch Evidence");
@@ -944,7 +945,10 @@ module.exports = {
   roundAdjacentPaths,
   hasExactCommand,
   hasRunMarkers,
+  sameEvidenceFile,
   validateAdjacentLog,
+  adjacentReportPath,
+  isAdjacentReportName,
   validateAdjacentPromotions,
   sha256File,
   sha256GitFile,

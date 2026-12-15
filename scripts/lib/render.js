@@ -31,6 +31,7 @@ function renderRunState(state, config, data) {
     `- current_phase: ${state.current_phase}`,
     `- current_round: ${state.current_round}`,
     `- max_rounds: ${config.max_rounds}`,
+    `- clean_rounds: ${config.clean_rounds}`,
     `- max_rounds_at_init: ${state.max_rounds_at_init}`,
     `- rounds_consumed: ${state.rounds_consumed}`,
     `- can_trigger_new_round: ${state.can_trigger_new_round}`,

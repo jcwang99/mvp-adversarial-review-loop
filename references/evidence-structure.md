@@ -210,6 +210,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 | 字段 | 说明 |
 |------|------|
 | `max_rounds` | 常规评审轮上限，>= 2 |
+| `clean_rounds` | 提前终审所需连续无新增范围内 P0/P1/P2 的轮数，默认 2 |
 | `role_models` | 用户指定的角色模型映射，默认 `{}`。键及解析顺序见 `SKILL.md` §0 |
 | `confirmed_by_user` | 必须为 true |
 | `confirmed_at` | ISO 8601 |
@@ -223,7 +224,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 | `overall_status` | in_progress / waiting_on_evidence / incomplete / converged / converged_with_manual_merge |
 | `current_phase` | baseline / review / adjudication / repair / verification / round_decision / final_audit / report |
 | `current_round` / `max_rounds` | 当前轮次 / 上限 |
-| `max_rounds_at_init` | 初始化时的上限，用于发现配置被改 |
+| `max_rounds_at_init` / `clean_rounds_at_init` | 初始化时的上限与提前终审阈值，用于发现配置被改 |
 | `rounds_consumed` | 已完成常规评审轮数（整数） |
 | `can_trigger_new_round` | 由脚本重算，等于 `rounds_consumed < max_rounds` |
 | `final_audit_attempt` | 0..3 |
@@ -438,7 +439,7 @@ Decision 取 accepted、needs-evidence、rejected 或 deferred。验证结果单
 
 裁决理由、命令、输出、挑战过程、补强过程和验证细节写在对应 finding 目录的记录中。
 
-更早轮次的 deferred 在每轮 adjudication 都必须由主代理复核：用原 finding ID 调用 `record-finding`，并带 `--deferred-review-action include|continue|reject` 和 `--deferred-review-reason TEXT`。脚本把结论写入 `deferred_review_*` 字段；离开 adjudication 前若还有遗漏或 action/decision 不一致，`advance` 会拒绝。
+更早轮次的 deferred 在每轮 adjudication 都必须由主代理复核：用原 finding ID 调用 `record-deferred-review --id ID --action include|continue|reject --reason TEXT`。脚本把结论写入 `deferred_review_*` 字段；离开 adjudication 前若还有遗漏或 action/decision 不一致，`advance` 会拒绝。
 
 ## screening-log.md
 
@@ -449,7 +450,7 @@ screening-log.md 按轮次记录全部原始评审报告及其去重/筛查结�
 - 重复报告：记录为 duplicate，并指向 canonical ID；原始 inbox 文件保留。
 - 进入 finding 生命周期的候选：记录 canonical ID 和证据目录路径。
 
-这样 raw_candidates 的计数可审计，同时 `findings.json` 只维护实际进入 finding 生命周期的唯一候选。
+无原始候选的背景观察在 `screening-log.md` 单独写 `- Awareness: R2 内容及依据`。finalize 汇总到 Awareness，不分配标准 ID，不计入候选或覆盖率。
 
 ### round-N/screening.json：机器可校验的筛查结果
 
@@ -464,7 +465,7 @@ screening-log.md 按轮次记录全部原始评审报告及其去重/筛查结�
 
 `disposition` 只能为 `duplicate`、`screened_out_preference`、`screened_out_scope`、`screened_out_contract`；`reason` 必填。只有 duplicate 指定 `canonical_id`，且必须指向本轮或更早轮次已登记的 finding。同角色去重可把多个 `--original-id` 映射到同一个标准 finding，此时多出的原始 ID 自动计入 duplicates；也可在 screening.json 中显式记录其中的重复项，但 canonical_id 必须一致，并至少保留一个没有 duplicate 标记的独立原始候选。跨角色重复使用 screening.json，不能违反 `record-finding` 的角色前缀限制。
 
-常规轮关闭前，脚本按候选身份核对 handoff、original_ids、screening.json 和 raw/duplicates/screened/replay_eligible 计数。每个原始候选必须有且仅有一个一致的去向；筛除项不能同时属于标准 finding。completed 轮次在 `validate` 和 `finalize` 时仍会复核。跨轮 deferred 继续使用原 finding ID，不算当前轮新候选；终审 finding 不计入常规轮独立 finding 数。
+常规轮关闭时，脚本按候选身份核对 handoff、original_ids、screening.json 并生成 raw/duplicates/screened/replay_eligible 计数。replay_eligible 是本轮全部常规标准 finding 数，含 deferred、rejected 和 needs-evidence。新增数按关轮时的严重度与裁决保存，后续复核不改历史轮次。每个原始候选必须有且仅有一个一致的去向；筛除项不能同时属于标准 finding。completed 轮次在 `validate` 和 `finalize` 时仍会复核。跨轮 deferred 继续使用原 finding ID，不算当前轮新候选；终审 finding 不计入常规轮独立 finding 数。
 
 常规评审候选以原始 inbox 的 handoff 为准。一个角色可以批量提交候选，同一身份的重复记录必须一致。裁决时保留原始 inbox。
 

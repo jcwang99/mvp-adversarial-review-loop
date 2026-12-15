@@ -247,6 +247,10 @@ function validateHandoff(project, file, round, roleSlugName, errors, data) {
   }
   if (!Array.isArray(handoff.findings)) return;
   for (const finding of handoff.findings) {
+    if (!finding || typeof finding !== "object") {
+      errors.push(`${label}: findings 条目必须是对象`);
+      continue;
+    }
     const id = finding.finding_id || "(missing id)";
     if (!TEMP_ID.test(String(finding.finding_id))) errors.push(`${label}: ${id} 临时 ID 非法`);
     if (!["P0", "P1", "P2", "P3"].includes(finding.severity)) errors.push(`${label}: ${id} severity 非法`);
@@ -390,7 +394,13 @@ function validateReplayEvidence(project, evidenceDir, label, errors) {
   } else if (testPolicy.sha256File(testPath) !== evidence.test_sha256) {
     errors.push(label + ": replay 测试文件 SHA-256 不匹配");
   }
-  if (typeof evidence.command !== "string" || !evidence.command.trim() || !Number.isSafeInteger(evidence.exit_status)) {
+  if (evidence.command === "manual") {
+    const steps = path.join(evidenceDir, "manual-steps.md");
+    if (testPath !== steps || !fs.statSync(steps, { throwIfNoEntry: false })?.isFile() ||
+        fs.lstatSync(steps).isSymbolicLink() || !fs.readFileSync(steps, "utf8").trim() || evidence.exit_status !== null) {
+      errors.push(label + ": manual 重放必须使用本 finding 的非空 manual-steps.md 和 exit_status: null");
+    }
+  } else if (typeof evidence.command !== "string" || !evidence.command.trim() || !Number.isSafeInteger(evidence.exit_status)) {
     errors.push(label + ": replay evidence 必须记录实际命令及数值退出码");
   }
 }
@@ -491,7 +501,7 @@ function validateFindingFiles(project, finding, errors, state) {
       } else if (finding.verification === "pass" && !verdictIsPass(verification)) {
         errors.push(`${label}: verification-result.md 的 Final Verdict 不是 pass`);
       }
-      if (finding.manual === true && !/manual/i.test(verification)) {
+      if (finding.manual === true && !/manual|人工复测/i.test(verification)) {
         errors.push(`${label}: manual findings 的 verification-result.md 缺少人工复测记录`);
       }
     }
@@ -614,6 +624,9 @@ function validateRounds(state, errors) {
         if (round[key] === null) errors.push(`round ${round.round}: completed 但 ${key} 未记录`);
       }
       if (Number.isInteger(round.raw_candidates) && Number.isInteger(round.duplicates) && Number.isInteger(round.screened_out)) {
+        if (round.new_in_scope_p0p1p2 > round.replay_eligible) {
+          errors.push("new_in_scope_p0p1p2 不能超过 replay_eligible");
+        }
         if (round.raw_candidates < round.duplicates + round.screened_out) {
           errors.push(`round ${round.round}: raw_candidates 小于 duplicates + screened_out`);
         }
@@ -632,7 +645,7 @@ function validateRounds(state, errors) {
 
 // Reconcile identities as well as totals: a plausible aggregate must never hide
 // an omitted candidate or an invented canonical finding.
-function validateRoundCandidates(project, round, data, errors) {
+function countRoundCandidates(project, round, data, errors) {
   const label = `round ${round.round}: candidate accounting`;
   const root = path.join(project, EVIDENCE, `round-${round.round}`);
   const candidates = new Map();
@@ -650,7 +663,7 @@ function validateRoundCandidates(project, round, data, errors) {
     if (["complete", "partial"].includes(handoff.review_status)) reviewedRoles.add(role);
     const seen = new Set();
     for (const candidate of handoff.findings) {
-      const id = candidate.finding_id;
+      const id = candidate?.finding_id;
       if (!TEMP_ID.test(String(id)) || roleSlug(String(id).split("-")[0]) !== role) {
         errors.push(`${label}: ${id} 与 handoff 角色不一致`);
         continue;
@@ -733,7 +746,21 @@ function validateRoundCandidates(project, round, data, errors) {
     else if (disposition.disposition === "duplicate") duplicates += 1;
     else if (String(disposition.disposition).startsWith("screened_out_")) screened += 1;
   }
-  const expected = { raw_candidates: candidates.size, duplicates, screened_out: screened, replay_eligible: findings.length };
+  return {
+    raw_candidates: candidates.size,
+    duplicates,
+    screened_out: screened,
+    replay_eligible: findings.length,
+    new_in_scope_p0p1p2: findings.filter((item) =>
+      ["P0", "P1", "P2"].includes(item.severity) && item.decision !== "rejected").length,
+  };
+}
+
+function validateRoundCandidates(project, round, data, errors, currentRound = null) {
+  const label = `round ${round.round}: candidate accounting`;
+  const expected = countRoundCandidates(project, round, data, errors);
+  // Later adjudications can change severity/decision but not the closing snapshot.
+  if (round.round !== currentRound) delete expected.new_in_scope_p0p1p2;
   for (const [key, value] of Object.entries(expected)) {
     if (round[key] !== value) errors.push(`${label}: ${key}=${round[key]}，实际应为 ${value}`);
   }
@@ -854,7 +881,7 @@ function validateProject(project, config, state, data) {
   }
   for (const round of state.rounds) {
     if (round.status === "completed") {
-      validateRoundCandidates(project, round, data, errors);
+      validateRoundCandidates(project, round, data, errors, state.current_round);
       const atDecision = round.round === state.current_round && state.current_phase === "round_decision";
       if (baselinePolicy?.tieringMode === "progressive" && (!atDecision || round.regression_gate)) {
         testPolicy.validateRoundRegression(project, round, errors, { requireCurrentHead: atDecision });
@@ -940,7 +967,15 @@ function validateProject(project, config, state, data) {
   return { errors, warnings, coverage: cov };
 }
 
-function guardCommit(project, findingId, testPaths, data, state) {
+function hasRepairChange(files, evidenceDir, manual) {
+  const changes = files.filter((file) => !/^(?:tests?|\.review-evidence)\//.test(file));
+  if (changes.some((file) => !/\.md$/i.test(file))) return true;
+  if (!changes.length || !manual || !evidenceDir) return false;
+  const steps = path.join(evidenceDir, "manual-steps.md");
+  return fs.lstatSync(steps, { throwIfNoEntry: false })?.isFile() && Boolean(fs.readFileSync(steps, "utf8").trim());
+}
+
+function guardCommit(project, findingId, testPaths, data, state, manual = false) {
   const errors = [];
   let staged = [];
   try {
@@ -986,14 +1021,9 @@ function guardCommit(project, findingId, testPaths, data, state) {
   for (const testFile of normalizedTests) {
     if (!staged.includes(testFile)) errors.push(`测试文件未暂存：${testFile}`);
   }
-  const sourceFiles = staged.filter(
-    (file) =>
-      !file.startsWith("tests/") &&
-      !file.startsWith("test/") &&
-      !file.endsWith(".md") &&
-      !file.startsWith(EVIDENCE)
-  );
-  if (sourceFiles.length === 0) errors.push("暂存区没有源代码改动");
+  if (!hasRepairChange(staged, finding && path.resolve(project, finding.evidence_dir), manual)) {
+    errors.push("暂存区没有源代码改动，纯 Markdown 修复需要 --manual 和 manual-steps.md");
+  }
   return errors;
 }
 
@@ -1004,6 +1034,7 @@ module.exports = {
   validateFindingFiles,
   validateReplayEvidence,
   validateRounds,
+  countRoundCandidates,
   validateRoundCandidates,
   validateAudits,
   auditEvidence,
@@ -1017,6 +1048,8 @@ module.exports = {
   gitCommitIsAncestor,
   readHeadFile,
   verdictIsPass,
+  reportDecisions,
+  hasRepairChange,
   extractSection,
   gitNameOnlyPaths,
   stagedFiles,

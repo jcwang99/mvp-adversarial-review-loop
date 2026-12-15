@@ -45,7 +45,7 @@
 - counterexample.md：`.review-evidence/round-[N]/inbox/[role-slug]/[临时_id]/counterexample.md`
 - output.log：完整命令输出，不要粘贴到回复或 counterexample.md 中
 - handoff.json：把下方 YAML 的等价 JSON 写入同一 inbox；这是 `reviewctl validate` 读取的结构化交接
-- 主代理会用 `reviewctl new-inbox` 预先创建目录；不要自行创建其他路径
+- 直接使用主代理传入的 `new-inbox` 输出路径（如 `.review-evidence/round-2/inbox/operations/OPS-001`）。`handoff.json` 与 `meta.json` 同目录。回传实际交接路径，缺目录时请主代理创建。
 
 **运行 reproduction**。从分配的 worktree 使用通用交接里的 `run-logged` 命令，在 `--command` 内指定单个临时测试，例如 `pnpm vitest run tests/review/candidates/r1_sec_001.test.js`，日志写入本候选的 `output.log`。
 
@@ -232,7 +232,7 @@ notes: "<简短说明，例如与原始证据的一致性>"
 ```
 ~~~
 
-`tested_commit` / `tested_tree_hash` 标识复现时被测代码状态；`test_path` 指向保存的正式复现文件或 `manual-steps.md`，`test_sha256` 对该证据文件的实际内容计算。验证时须核对 commit/tree 与路径内文件哈希，后续工作区修改不能替代原证据文件。
+无法自动化时填 `"command": "manual", "exit_status": null`，`test_path` 指向本 finding 的 `manual-steps.md`，写明实际观察。`tested_commit` / `tested_tree_hash` 标识复现时被测代码状态；`test_path` 指向保存的正式复现文件或 `manual-steps.md`，`test_sha256` 对该证据文件的实际内容计算。验证时须核对 commit/tree 与路径内文件哈希，后续工作区修改不能替代原证据文件。
 
 ---
 
@@ -434,7 +434,7 @@ blockers: []
 独立验证 [标准 finding ID]。输入为 [原始反例、复现记录、实现报告、修复提交、正式测试路径、当前 HEAD]，以及 [severity、changed files、baseline 测试策略和缓存]。使用主代理给出的技能绝对路径。只读使用 reviewctl，主代理负责登记。
 
 1. 按 changed files 和 baseline 高风险路径独立判断风险，影响不明按 high。核对修复前证据的 commit、tree 和测试文件 SHA-256。P0/P1、高风险或证据无法核对时，在修复前提交的独立 worktree 重放。隔离失败则报告阻塞并保留用户工作区。
-2. 在修复后的 HEAD 重放原始反例，检查断言是否覆盖 claim。手工 finding 独立执行 manual-steps.md。already_fixed 还要核对已提交的正式测试及历史修复提交。
+2. 在修复后的 HEAD 重放原始反例，检查断言是否覆盖 claim。手工 finding 独立执行 manual-steps.md，将观察结果写入 `## Manual` 或 `## 人工复测`。already_fixed 还要核对已提交的正式测试及历史修复提交。
 3. 按 SKILL.md §1 的表运行 impacted 或 full。progressive 普通 P2/P3 核对 GREEN fast 后运行 impacted。高风险、P0/P1、full-everywhere 由你独立运行 full。already_fixed 的 baseline ancestor 例外见 tdd-and-commit.md。实现阶段应通过的门禁失败或证据无效时，将问题交回主代理。
 4. 为相邻路径生成至少两个用例（正常和边界），写入 tests/review/verifications/r{round}_f{num}_{slug}_adjacent{suffix}，供轮末和终审前批测。无法生成时说明原因。
 5. 在 finding 目录写 verification-result.md，包含 Final Verdict、修复前后结果、风险判断及 Reviewctl Verification Evidence JSON；精确字段见 evidence-structure.md。impacted 须说明传递反向依赖闭包，独立 full 须填写 full_test_suite 和实际 tested_commit。单次 full 使用独立日志，以便轮末核对同一次运行。
@@ -480,7 +480,7 @@ blockers: []
 1. 独立检查当前 HEAD 是否满足 MVP 承诺
 2. 寻找新的缺陷、遗漏的边界情况、回归问题
 3. 不要假设之前的评审已覆盖所有问题
-4. 报告独立观察到的候选。主代理在盲扫交付后核对历史重复项。
+4. 任务较长时，在原会话按检查范围回报阶段进度、运行中命令和阻塞。完成后保存盲扫摘要，标明未覆盖路径和独立观察到的候选。主代理在盲扫交付后核对历史重复项。
 
 ## 文件组织
 - 临时测试文件：tests/review/candidates/r{round}_finalaudit_fa{n}{suffix}（如 r1_finalaudit_fa001.test.js 或 r1_finalaudit_fa-001.test.js）

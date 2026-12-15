@@ -53,7 +53,7 @@
 **必须委派**：每个角色一个独立、只读的评审子代理。
 
 - 每轮至少 3 个不同角色，最多 6 个；角色表见 `SKILL.md`。
-- 默认串行；用 `reviewctl new-inbox --round N --role SEC --temp-id SEC-001` 创建独立 inbox 和 `meta.json`。临时 ID 只需在角色目录内唯一。
+- 默认串行；用 `reviewctl new-inbox --round N --role SEC --temp-id SEC-001` 创建独立 inbox 和 `meta.json`。把命令返回的目录原样发给代理，交接文件放在该目录内。临时 ID 只需在角色目录内唯一。
 - 评审代理只写指定 inbox、候选临时测试及隔离数据，保留源代码、正式测试和配置，不得安装依赖或提交；不得查看其他角色的 findings，也不要把个人偏好当缺陷。
 - 临时测试写入 `tests/review/candidates/`，文件名使用角色 code 和语言对应的测试后缀：JS/TS `r{round}_{role-token}_{seq}.test.js|.spec.ts`，Python/Go/Ruby `..._test.py|_test.go|_spec.rb`，Java/C# `...Test.java|Test.cs`，Rust `....rs`；完整规则见 `evidence-structure.md`。若发现临时测试会被日常测试收集，停止并报告阻塞，不要自行修改项目配置。
 - 从项目根目录运行，使用项目自身的测试框架和依赖；需要隔离数据时放在 `.review-evidence/round-[N]/_testdata/[role-slug]/`。
@@ -65,9 +65,7 @@
 
 离开 `review` 前统计实际开展评审的不同角色，至少 3 个。`complete` 和有实际检查的 `partial` 可以计入，`blocked` 保留阻塞记录。核对 `partial` 披露的缺口，必要时在本阶段补派角色并创建 inbox。
 
-**完成后**：运行 `reviewctl record-round --round N --raw N --duplicates N --screened N --new-p0p1p2 N`，再运行 `reviewctl advance --to adjudication`。
-
-若裁决使 finding 升级至 P0/P1/P2，在 adjudication 阶段重新运行 `record-round` 修订当前轮计数。该计数不得小于 `findings.json` 中本轮未 rejected 的 P0/P1/P2 数；已完成轮次不可修订。
+**完成后**核对至少三个角色实际开展评审并提交 `handoff.json`，运行 `reviewctl advance --to adjudication`。关闭本轮时 CLI 自动统计候选和裁决结果。
 
 ## 2. adjudication
 
@@ -79,7 +77,7 @@
 2. 对其余候选去重；重复项指向 canonical ID，保留原始 inbox。跨角色重复必须在 screening.json 中记录 duplicate 和 canonical_id；同角色多 original-id 映射到同一标准 finding 时自动计算重复数。
 3. 进入生命周期的候选分配标准 ID（`R[N]-F[XXX]-[CAT]`），把 inbox 的内容平铺复制到 `.review-evidence/round-[N]/[标准 ID]/`（保留原始 inbox；不要把 `inbox/[...]/[临时 ID]/` 整个目录嵌套进去），并把候选复现文件复制为 `reproduce.*`；`tests/review/` 中的原文件保留运行用。独立审查及裁决完成后，再用 `reviewctl record-finding` 登记结论。
 4. 标准 ID 一旦分配，永久计入覆盖率分母，即使后来 rejected 或 deferred。
-5. 关闭本轮前核对所有候选的去向并更新 record-round 计数。脚本会在进入 round_decision 以及已完成轮次的 validate/finalize 时拒绝遗漏候选、无来源的标准 finding、矛盾的筛查映射或不符的计数。
+5. 关闭本轮前核对所有候选的去向。单纯的背景观察可以在 `screening-log.md` 另写一行 `- Awareness: R2 观察内容及依据`，无需分配 ID。已有候选必须正常筛查，契约缺陷仍走裁决流程。脚本会在进入 round_decision 以及已完成轮次的 validate/finalize 时拒绝遗漏候选、无来源的标准 finding、矛盾的筛查映射或不符的计数。
 
 筛查决策流程：
 
@@ -140,7 +138,7 @@
 - 若由未提出该候选的挑战代理兼做复现，为该会话提供两份模板并收取 `replay-review.md` 和 `challenge-result.md`。原评审员的运行结果作为线索。两个角色指定不同模型且均需使用时，分别委派。
 - 可将最多 5 个符合独立性条件的 findings 交给同一复现审查代理，依次执行；默认不并行，除非用户明确授权且有独立 worktree。
 - 记录精确命令/操作、环境、退出状态、观察结果和证据路径；主代理必须检查证据与 claim 相符，并在 `adjudication.md` 注明执行者和证据路径。不要求主代理重复每条常规命令，但证据必须与 claim 相符。
-- 手工步骤仅在确认无法自动化时使用，并在 `manual-steps.md` 记录无法自动化的原因、前提、精确操作和观察点。
+- 文档契约错误等无法自动化的反例，在 `manual-steps.md` 记录原因、前提、精确操作和观察点。重放证据使用 `"command": "manual", "exit_status": null` 和该文件的路径与哈希，无需另造可执行测试。
 - P0/P1、权限/数据完整性/公开 API、高影响或证据异常项：主代理必须亲自检查证据，或在独立复现之外再委派第二个独立审查；实际复现仍应由未提出该候选的代理执行（除非触发 §2.3 末尾的主代理兜底并留痕）。
 - 没有未参与该 finding 的独立代理可用（所有可用代理都提交过相关候选，或没有代理可用）时，主代理经用户明确授权后才能亲自复现；用 `reviewctl authorize --action main-agent-reproduction --scope ID --decision authorized` 留痕，并在 `record-finding` 时加 `--reproduced-by main-agent`，在 `adjudication.md` 标为高风险，最终报告单独披露。有独立代理可用时不得使用兜底。
 
@@ -173,24 +171,15 @@
 
 每轮 adjudication 开始时，主代理读取 `findings.json`，找出所有 `decision=deferred` 且 ID 轮次小于 `current_round` 的 finding，逐条给出本轮结论。不能只在上一轮的 `disposition_plan` 里写“下一轮处理”就跳过。
 
-对每条 finding，使用原标准 ID、原证据目录和原 `--original-id` 重新运行 `record-finding`，不要新建 finding 或复制证据目录：
+沿用原 ID 和证据目录，逐项运行以下命令。`continue` 保留原处置计划和授权记录。需要同时变更严重度等字段时，用完整的 `record-finding` 参数并附 `--deferred-review-action`、`--deferred-review-reason`。
 
-| 结论 | 状态处理 | 必填参数 |
-|------|----------|----------|
-| `include` | 改 `accepted`，进入本轮 repair | `--decision accepted --reproduced true --reproduction-status reproduced --deferred-review-action include --deferred-review-reason TEXT` |
-| `continue` | 保持 `deferred` | `--decision deferred --deferred-reason TEXT --disposition-plan TEXT --deferred-review-action continue --deferred-review-reason TEXT` |
-| `reject` | 改 `rejected` | `--decision rejected --reproduced false --reproduction-status not-reproduced --deferred-review-action reject --deferred-review-reason TEXT` |
-
-例如把上一轮的 deferred 纳入本轮：
-
-```bash
-reviewctl record-finding --id R1-F001-PERF --role PERF --original-id PERF-001 \
-  --severity P2 --decision accepted --reproduced true --reproduction-status reproduced \
-  --evidence-dir .review-evidence/round-1/R1-F001-PERF --change-origin pre-existing \
-  --deferred-review-action include --deferred-review-reason "本轮纳入修复"
+```text
+reviewctl record-deferred-review --id R1-F001-PERF --action continue --reason "依赖仍未就绪"
+reviewctl record-deferred-review --id R1-F002-REL --action include --reason "本轮可以修复"
+reviewctl record-deferred-review --id R1-F003-FUNC --action reject --reason "独立复核取得反证"
 ```
 
-- 同步更新原 finding 的 `adjudication.md`：`include` 改为 `accepted`，`reject` 改为 `rejected`，`continue` 保持 `deferred`；`reject` 还必须在 `replay-review.md` 记录新的反证。
+- 同步更新原 finding 的 `adjudication.md`：`include` 改为 `accepted`，`reject` 改为 `rejected`，`continue` 保持 `deferred`；`reject` 还必须在 `replay-review.md` 记录新的反证和唯一的 `**Status**: not-reproduced`。纳入 P0/P1 仍需挑战结论或明确授权。
 - `include` 后需要正式复现测试才能进入 repair。先检查 `tests/review/reproductions/` 是否已有 `r{轮次}_f{编号}_*`；上一轮 accepted 的测试会保留，存在就直接复用，不要重新生成。仅当该文件确实不存在时，才从 finding 目录的 `reproduce.*` 恢复为 `tests/review/reproductions/r{轮次}_f{编号}_{slug}{后缀}`，或提供 `manual-steps.md`。不要清空 `tests/review/` 中其他 finding 的测试。
 - 脚本在离开 adjudication 前检查：所有更早轮次的 deferred 必须有 `deferred_review_round = current_round`、合法 action 和理由；否则 `advance --to repair` / `--to round_decision` 会拒绝。
 - 本轮新产生的 deferred 不要求本轮复核，从下一轮 adjudication 开始检查。
@@ -220,11 +209,12 @@ reviewctl record-finding --id R1-F001-PERF --role PERF --original-id PERF-001 \
 所有 decision 确定后，主代理批量处理：
 
 - accepted：按 `r{round}_f{num}_{slug}` 重命名并移到 `tests/review/reproductions/`，保留语言对应的测试后缀（`.test.js`、`_test.py`、`_test.go`、`_spec.rb`、`Test.java`、`Test.cs`、`.rs` 等）。
-- rejected / needs-evidence / deferred：删除临时测试文件；手工 finding 保留 `manual-steps.md`。
+- rejected / needs-evidence / deferred 保存持久反例后，删除本次临时测试，同步撤销本次添加的 `[[test]]`、feature、测试入口及 harness 引用。优先在隔离环境运行候选，避免影响正式套件。保留用户配置、正式回归测试和人工步骤。不得摘掉正式测试来取得绿色结果。
+- 候选前提或断言有误时先修正并重放。无法证明 claim 时按 §2.3 处理，单凭 RED 不能判 deferred。
 
 移动或删除前，必须把自动化反例保存为标准 finding 目录中的 `reproduce.*`；筛除项则保存在原 inbox 的 `reproduce.*`。保留原始 handoff 及其候选路径作为来源记录，不把 `reproduction_file` 改成正式复现测试名。校验器在临时路径不存在时检查该轮候选对应的持久反例；原文件及持久副本均丢失仍会失败。
 
-**完成后**：有 accepted → `reviewctl advance --to repair`；无 accepted → `reviewctl advance --to round_decision`。
+**完成后**：有待修 accepted → `reviewctl advance --to repair --finding ID`；无待修项且全部终结 → `reviewctl advance --to round_decision`。
 
 ## 3. repair
 
@@ -256,7 +246,7 @@ reviewctl optimistic-promote --id ID
 - 实现代理只处理当前 finding；RED 必须先确认，测试必须合并到项目正式测试文件。确实无法自动化时使用 `--manual`，并在 `implementation-result.md` / `verification-result.md` 记录人工复测。
 - 按 `SKILL.md` §1 的门禁表和 `tdd-and-commit.md` 记录 GREEN、质量检查及修复 tree。快速套件缩放长测时记录实际 profile、保留的断言和未覆盖的语义。
 - 进入 repair 时脚本将 HEAD 和逐文件暂存差异记录在 `repair_baseline_index`；提交只包含当前 finding 的源代码、正式测试和必要配置；不包含 `.review-evidence/` 或 `tests/review/` 临时文件。
-- 提交前运行 `reviewctl guard-commit --finding [ID] --test [PATH]`；脚本会拒绝证据目录、临时测试目录，以及在进入 repair 前就已暂存的用户改动。
+- 提交前运行 `reviewctl guard-commit --finding [ID] --test [PATH]`，纯手工修复用 `--manual` 替换测试路径参数；脚本会拒绝证据目录、临时测试目录，以及在进入 repair 前就已暂存的用户改动。
 | 实现代理交付 | 主代理在 `repair` 中登记及转移 |
 |---|---|
 | `fixed` / `already_fixed` | `record-implementation --id ID --status fixed --commit SHA --test PATH`（已有修复用 `--status already_fixed`）。无法自动化的手工项用 `--manual`。核对正式测试已提交，再 `advance --to verification`。已有修复的测试和历史 SHA 要求见 `tdd-and-commit.md`。 |
@@ -282,7 +272,7 @@ reviewctl optimistic-promote --id ID
 | 当前结果 | 主代理下一步 |
 |---|---|
 | `pending` | 查原验证会话和当次报告。已有完整结果就登记，仍在执行就续接该会话。若这是显式重开后的 `pending`，使用新一轮的实跑证据。 |
-| `pass` | 有其他待修项时 `advance --to repair`，全部终结时 `advance --to round_decision`。 |
+| `pass` | 有其他待修项时 `advance --to repair --finding ID`，全部终结时 `advance --to round_decision`。 |
 | `fail` 且有预算、未标 unresolved | `advance --to repair` 重修当前项，再走正式验证。新回归有独立证据时可进 `adjudication`。 |
 | `inconclusive` 且 `verification_attempts < 2`、未标 unresolved | 若能补验，在 `verification` 执行 `advance --to verification`，为同一 finding 显式开启下一次验证。保存前次报告及日志，确认状态已回到 `pending` 后，重新委派独立验证代理，最多再委派一次。 |
 | 预算耗尽或此次阻塞无法继续 | 用 `mark-unresolved --id ID --reason TEXT` 登记未解决，再处理其他项。有新裁决依据时按 §2 处理。已标 unresolved 的项直接续接其他项。 |
@@ -299,7 +289,7 @@ reviewctl optimistic-promote --id ID
 2. `reviewctl advance` 在进入 `round_decision` 时自动设置 `rounds_consumed = current_round` 并重算 `can_trigger_new_round`。
 3. `progressive` 要求每轮有当前 HEAD 的 full 证据。若运行时、依赖、环境变量、外部服务或数据、长测资源条件均与原运行相同，且没有新失败、flaky 或要求现场重跑的验证目标，先用 `reviewctl record-round-regression --reuse`。它只引用最近登记的成功 full（结构化基线、验证代理的 full、或实跑的轮末 full），复核 HEAD、产品工作区、baseline、证据与日志哈希。Git 之外的输入由主代理核实。条件不明、命令拒绝或没有记录时，在干净的当前 HEAD 实跑一次 full，并用 `record-round-regression --status pass|fail --evidence FILE` 登记新的原始证据。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞进入 adjudication。
 4. 检查进入最终审计的条件：
-   - 提前收敛：从第 2 轮起，最近连续两轮都没有新找到的、范围内的 P0/P1/P2。
+   - 提前收敛：至少完成两轮且最近连续 `clean_rounds` 轮（默认 2）未新增范围内 P0/P1/P2。达到条件优先终审，`max_rounds` 是上限。
    - 达到上限：完成 `max_rounds` 轮。
 5. 分支：
    - 不满足且 `can_trigger_new_round = true`：`reviewctl advance --to review`。
@@ -311,11 +301,13 @@ reviewctl optimistic-promote --id ID
 
 ### 5.3 相邻批测与终审前聚合
 
+`--log` 指向 `.review-evidence/` 内本次 `run-logged` 的独立原始日志。CLI 自动计算日志哈希、写入 `adjacent-batch.md` 并登记状态。不要手写报告、把报告用作日志或手改哈希。
+
 `adjacent-plan` 只输出清单和命令，`record-*` 只登记证据，不执行测试。主代理运行输出的精确命令，核对框架实际执行的文件与用例、没有跳过或漏跑，再登记真实计数。路径使用 `tests/review/verifications/` 内的规范相对路径，字符限字母、数字、点、下划线、连字符和目录分隔符；每个登记文件必须含实际测试。命令模板和项目适配脚本必须将清单视为完整执行范围。
 
 1. **每轮末尾**：`reviewctl adjacent-plan --scope round` 仅选择在本轮 verification 登记的测试。按输出运行后，用 `record-adjacent-batch --status ... --command ... --exit-status ... --tree-hash ... --tested-commit ... --log ... --test-count ... --failed-count ...` 登记。本轮没有测试则跳过。finding 源自更早轮次但本轮才完成验证时，测试计入本轮。
 2. **每次终审前**：`reviewctl adjacent-plan --scope all` 合并历史登记清单，按本节第 4 条核对已登记的升级；无剩余路径时不要求聚合批测。否则在当前 HEAD 对应的代码状态上执行，并用 `record-final-adjacent-batch --attempt K` 加同样的证据参数登记，`K = final_audit_attempt + 1`。记录后 HEAD、路径或测试内容改变时，须重新运行；已有轮末通过记录不能替代本次聚合。代码状态、测试内容和日志真实性由主代理对照原始运行核实。
-3. **失败或阻塞**：失败附 `--failed-finding ID`（失败用例原所属 finding，可跨轮），阻塞附 `--reason`。聚合未通过不能进入终审；`advance --to adjudication` 可重开当前轮，失败场景写入当前轮候选，按独立复现、裁决、TDD、验证处理并更新 `record-round` 计数。重跑沿用尚未启动的审计 attempt，但用新的日志路径；脚本将旧记录归档为 `adjacent-batch-attempt-N.md`，原始日志不得覆盖。重新判断轮次条件；批测本身不消耗新常规轮或终审次数。
+3. **失败或阻塞**：失败附 `--failed-finding ID`（失败用例原所属 finding，可跨轮），阻塞附 `--reason`。聚合未通过不能进入终审；`advance --to adjudication` 可重开当前轮，回到 adjudication 后用 `new-inbox` 为本轮已登记角色补建独立目录，保留失败场景的交接，按独立复现、裁决、TDD、验证处理，重新关轮时自动结算。重跑沿用尚未启动的审计 attempt，但用新的日志路径；脚本将旧记录归档为 `adjacent-batch-attempt-N.md`，原始日志不得覆盖。重新判断轮次条件；批测本身不消耗新常规轮或终审次数。
 4. **升级正式测试**：缺陷处理完成、本轮批测通过后，运行 `promote-adjacent-test --test <原相邻路径> --finding <已验证缺陷 ID> --formal-test <已提交正式测试> --reason <覆盖对应关系>`。主代理核对正式用例保留了原断言；登记保存源测试哈希、正式测试路径、提交和哈希。每次生成全历史计划时，只有正式文件在工作树、暂存区均与当前 HEAD 一致，且 HEAD 中的文件内容 SHA-256 仍等于升级登记值，才从聚合中排除原相邻测试。正式文件被修改、删除，或无法与 HEAD 核对时，`adjacent-plan --scope all` 会自动选回原测试。保留原文件及其 fixture，按当次计划执行。
 
 相邻测试登记历史不会随 finding 重裁决清空。已完成轮次的测试文件及其依赖 fixture 必须保留到流程结束；重验新增用例使用新的文件名，不覆盖历史测试。不得通过删除文件或取消登记缩小聚合范围。
@@ -337,7 +329,7 @@ reviewctl optimistic-promote --id ID
 - 主代理从 `baseline.md` 提取 MVP 范围、验收标准、当前 HEAD、测试/构建命令，直接写在提示中。
 - 不提供 finding、adjudication、历史评审结论或修复清单。
 - 审计代理不得读取 `.review-evidence/` 中任何历史内容；完整候选证据写入 `inbox/`，摘要只在 `blind-scan.md` 记录一次。
-- 使用 `agent-prompts.md` 的最终审计第一阶段模板；没有发现时返回 `findings: []`。第一阶段可用 focused/impacted 探索，full 测试留给第二阶段。
+- 使用 `agent-prompts.md` 的最终审计第一阶段模板；没有发现时返回 `findings: []`。第一阶段可用 focused/impacted 探索，full 测试留给第二阶段。长任务在原会话报告已检查路径、进行中的命令和阻塞。长时间无输出先看会话状态和分配的日志，尝试续接。只有部分结果时不能登记 complete。
 
 ### 6.2 第二阶段：定向复核
 
@@ -345,7 +337,7 @@ reviewctl optimistic-promote --id ID
 - 在当前审计 HEAD 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。
 - 要求逐项复核修复有效性、回归、测试覆盖、遗留风险。
 - 在 `targeted-review.md` 的 `## Reviewctl Audit Evidence` 小节内写一个 JSON 代码块，顶层 `full_suite` 沿用轮末格式，包含 `tested_commit`。日志固定为本 attempt 的 `output-full-suite.log`。full 失败且发现新问题时记录 `fail`、实际非零退出码并转裁决；收敛要求最近一次终审 full 通过。
-- 运行 `reviewctl record-audit --attempt K --status complete --new-issues N --auditor NAME` 记录结果；审计代理身份写入 state 和 `blind-scan.md`。审计无法完成时可用 `--status failed` 记录（不要求两份报告），随后从 `final_audit` 进入 `report` 并 `finalize --status incomplete`；已记录的 attempt 不能覆盖。
+- 运行 `reviewctl record-audit --attempt K --status complete --new-issues N --auditor NAME` 记录结果；审计代理身份写入 state 和 `blind-scan.md`。审计无法完成时可用 `--status failed` 记录（不要求两份报告），随后从 `final_audit` 进入 `report` 并 `finalize --status incomplete`；已记录的 attempt 不能覆盖。登记后按 CLI 提示显式运行 `advance --to report`（失败或无新问题）或 `advance --to adjudication`（完成且有新问题）。
 - `new_issues=N` 表示该 attempt 报告了 N 个新问题；进入 `adjudication` 后必须为这 N 个问题各记录一个 `source=final-audit`、`audit_attempt=K` 的 finding（重复项也要记录并裁决/去重），否则 `advance --to round_decision` 和 `finalize` 都会拒绝。仅记录 1 个 rejected finding 不能代表 N 个问题已裁决。
 
 ### 6.3 发现新问题

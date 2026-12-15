@@ -12,7 +12,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 从被评审项目的 Git 根目录运行，要求 Node.js ≥18。`init` 在写入证据前检查目标是 Git 工作树根目录且 HEAD 已有提交。下文的 `reviewctl` 均指 `node "<技能绝对路径>/scripts/reviewctl.js"`。从本次加载的技能定位脚本和恢复指南。
 
 1. **分辨首次运行与恢复。** 已有 `.review-evidence/review-config.json` 或状态文件时，按技能目录的 `AGENTS.md` 检查运行进度。首次运行先保存分支、HEAD、`git status --short`（含暂存改动），供初始化后填写 baseline。
-2. **一次收集启动选择。** 沿用用户已确认的轮次上限（至少 2，默认 5）和模型，只询问尚需确认的上限，同时允许用户指定任意角色模型。非交互示例为 `reviewctl init --max-rounds 5 --user-confirmed --role-model review=model-a --role-model FUNC=model-b`。在交互终端也可用 `reviewctl init --interactive`，一行输入 `5 review=model-a FUNC=model-b`。直接提交空行会采用 5 轮和默认模型配置。两个例子中的模型名均替换为 harness 可用的标识。
+2. **一次收集启动选择。** 沿用用户已确认的轮次上限（至少 2，默认 5）和模型，只询问尚需确认的上限，同时允许用户指定任意角色模型。非交互示例为 `reviewctl init --max-rounds 5 --user-confirmed --role-model review=model-a --role-model FUNC=model-b`。在交互终端也可用 `reviewctl init --interactive`，一行输入 `5 review=model-a FUNC=model-b`。直接提交空行会采用 5 轮和默认模型配置。模型名替换为 harness 可用的标识。用户指定提前终审阈值时，给 `init` 加 `--clean-rounds N`（1 到轮次上限，默认 2）。
 3. **应用模型。** 初始化后用 `reviewctl model-for --role main` 解析主代理模型。每次委派按实际角色查询，下表给出上例的结果。解析只读取保存的配置。若返回对象的 `model` 有值，主代理将其传给 harness 的模型参数或角色配置。未指定模型且没有可继承配置时返回 `model: null`，主代理可沿用 harness 默认值，也可按任务和 harness 能力选择可用模型。主代理自身的模型切换取决于 harness 能力。
 
 | 调度对象 | `--role` | 上例返回的 `model` |
@@ -57,7 +57,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 
 阶段手册 `references/phase-playbooks.md` 的 §0–§7 与上表依次对应。安全领域评审使用静态代码检查及防御性断言验证权限、隔离和数据保护契约。
 
-委派时取 `references/agent-prompts.md` 的角色模板；修复和提交读 `references/tdd-and-commit.md`，机器证据示例见 `references/evidence-structure.md`。完成后可按 `references/archival.md` 归档。
+登记前查[校验清单](references/validation-checklist.md)，核对阶段、命令与证据字段。委派时取 `references/agent-prompts.md` 的角色模板；修复和提交读 `references/tdd-and-commit.md`，机器证据示例见 `references/evidence-structure.md`。完成后可按 `references/archival.md` 归档。
 
 ## 3. 委派硬门禁
 
@@ -66,7 +66,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 - **review**：每个角色一个独立、只读子代理；至少 3 个不同角色实际开展评审。主代理核对 `review_status`、`blockers`、`uncovered_paths`，按实际覆盖判读本轮结论。用 `reviewctl new-inbox` 创建 inbox；临时测试只写 `tests/review/candidates/`；每个代理必须写 `handoff.json`。
 - **adjudication**：复现必须由未提出该候选的独立代理执行，并写入 `replay-review.md`；提出者不能单独决定自己的 finding；P0/P1、权限/数据完整性/公开 API 或证据异常项，主代理必须检查证据，必要时再委派第二个独立审查。
 - **必须挑战**：所有拟 accepted 的 P0/P1，以及复现结果矛盾或不寻常的证据。无法挑战必须范围项时，必须获得用户明确授权并留痕。
-- **repair**：一个实现代理只处理一个 finding；必须按 TDD 先 RED 后 GREEN；一个 finding 一个提交；当前项终结后，仍在 `repair` 且有其他待修项时用 `next-finding` 切换。
+- **repair**：一个实现代理只处理一个 finding；必须按 TDD 先 RED 后 GREEN；一个 finding 一个提交；进入修复用 `advance --to repair --finding ID`。当前项终结后仍在 `repair` 时，用 `next-finding --finding ID` 切换。
 - **verification**：验证代理不能是实现者；复现证据必须包含 tested commit、tree hash 和测试文件 SHA-256。P0/P1、高风险或复现哈希无法核对时，验证代理必须在修复前 commit 的独立 worktree 重放原始反例；其余可信证据可跳过修复前重放，但仍需运行修复后的反例和 §1 规定的回归范围。至少生成 2 个相邻测试（正常 + 边界）放入 `tests/review/verifications/`，由主代理在轮末及终审前批测；发现缺陷时转为正式测试并登记 finding。无法生成时用 `--adjacent-reason` 说明；验证代理的 `blocked` 结论按 `inconclusive` 记录；失败登记及重验预算见阶段手册 §4。
 - **final_audit**：启动每次终审前，若全历史相邻计划非空，在当前 HEAD 完成聚合批测并记录 attempt、路径、哈希、精确命令、提交、tree、日志及计数；失败须按 finding 流程处理后重跑，终审后有新修复轮则重新聚合。已升级测试按阶段手册 §5.3 核对替代关系，保留原测试。审计代理不得参与过评审、复现、挑战、补强、实现或验证；第一阶段盲扫不得读取 `.review-evidence/` 历史内容；第一阶段保存后才发第二阶段材料；最多 3 次尝试。
 - **主代理兜底**：只有没有未参与该 finding 的独立代理可用（所有可用代理都提交过相关候选，或没有代理可用）且用户明确授权时，主代理才能亲自复现或验证；必须在 `adjudication.md` 标为高风险，并在最终报告单独披露。
@@ -95,7 +95,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 
 ## 5. 收敛判定
 
-**进入终审的轮次条件**满足其一即可。常规评审已完成 `max_rounds` 轮，或从第 2 轮起最近连续两轮均无新的范围内 P0/P1/P2。进入前按阶段手册 §5 核对轮末门禁。筛除、去重、最终 rejected 的候选和 P3 均不计入新增数。
+**进入终审的轮次条件**满足其一即可。常规评审已完成 `max_rounds` 轮，或从第 2 轮起最近连续 `clean_rounds` 轮均无新的范围内 P0/P1/P2。达到条件后优先进入终审。进入前按阶段手册 §5 核对轮末门禁。筛除、去重、最终 rejected 的候选和 P3 均不计入新增数。
 
 **两种收敛状态必须同时满足以下条件。**
 

@@ -145,11 +145,12 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-function defaultConfig(project, maxRounds, mode, roleModels = {}) {
+function defaultConfig(project, maxRounds, mode, roleModels = {}, cleanRounds = 2) {
   const at = now();
   return {
     schema_version: SCHEMA_VERSION,
     max_rounds: maxRounds,
+    clean_rounds: cleanRounds,
     role_models: roleModels,
     confirmed_by_user: true,
     confirmed_at: at,
@@ -167,6 +168,7 @@ function defaultState(config) {
     current_phase: "baseline",
     current_round: 1,
     max_rounds_at_init: config.max_rounds,
+    clean_rounds_at_init: config.clean_rounds,
     rounds_consumed: 0,
     can_trigger_new_round: true,
     final_audit_attempt: 0,
@@ -266,6 +268,9 @@ function validateConfig(config) {
   if (!Number.isInteger(config.max_rounds) || config.max_rounds < 2) {
     errors.push("max_rounds 必须是 >= 2 的整数");
   }
+  if (!Number.isInteger(config.clean_rounds) || config.clean_rounds < 1 || config.clean_rounds > config.max_rounds) {
+    errors.push("clean_rounds 必须是 1 到 max_rounds 之间的整数");
+  }
   if (config.confirmed_by_user !== true) errors.push("max_rounds 未记录用户确认");
   if (!["interactive", "agent_declared"].includes(config.confirmation_mode)) {
     errors.push("confirmation_mode 非法");
@@ -287,6 +292,9 @@ function validateState(state, config) {
   }
   if (config && Number.isInteger(config.max_rounds) && state.current_round > config.max_rounds) {
     errors.push("current_round 不能大于 max_rounds");
+  }
+  if (config && state.clean_rounds_at_init !== config.clean_rounds) {
+    errors.push("review-config.json 的 clean_rounds 与初始化记录不一致");
   }
   if (config && state.max_rounds_at_init !== config.max_rounds) {
     errors.push("review-config.json 的 max_rounds 与初始化记录不一致");
