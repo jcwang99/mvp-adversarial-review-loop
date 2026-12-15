@@ -396,6 +396,26 @@ function sameRunLog(project, first, second) {
   return !!id && id === runId(project, second);
 }
 
+// Inspect only registered reports. An agent can copy a run to the expected
+// destination, so compare the runner ID as well as path aliases.
+function* findingLogs(project, data) {
+  for (const item of data?.findings || []) {
+    if (!item.evidence_dir) continue;
+    function report(name, heading) {
+      const file = resolveEvidencePath(project, path.join(item.evidence_dir, name), [], name);
+      return file && parseJsonSection(fs.readFileSync(file, "utf8"), heading, name).value;
+    }
+    if (item.implementation_status === "fixed") {
+      const green = report("implementation-result.md", "Reviewctl GREEN Evidence");
+      yield green?.full_suite?.log;
+      yield green?.fast_suite?.log;
+    }
+    if (item.verification === "pass") {
+      yield report("verification-result.md", "Reviewctl Verification Evidence")?.regression?.log;
+    }
+  }
+}
+
 function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND") {
   return matchesLogMarkers(fs.readFileSync(logPath, "utf8"), commandKey, command, `EXIT_CODE=${exitStatus}`);
 }
@@ -662,7 +682,7 @@ function validateBatchFiles(project, state, policy, paths, batch, label, errors)
   }
 }
 
-function validateAdjacentBatch(project, round, state, data, errors, policy = parseBaselinePolicy(project).policy, git = commitChecks(project)) {
+function validateAdjacentBatch(project, round, state, data, errors, policy = parseBaselinePolicy(project).policy, git = commitChecks(project), failedAuditHead = null) {
   const batch = round?.adjacent_batch;
   const expectedPaths = roundAdjacentPaths(state, round.round);
   if (!expectedPaths.length) return;
@@ -688,7 +708,7 @@ function validateAdjacentBatch(project, round, state, data, errors, policy = par
     errors.push(`round ${round.round}: adjacent_batch.test_paths 必须精确覆盖本轮所有相邻测试`);
   }
   validateBatchFiles(project, state, policy, expectedPaths, batch, "round " + round.round, errors);
-  validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `round ${round.round}: adjacent batch`, errors);
+  validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `round ${round.round}: adjacent batch`, errors, failedAuditHead);
   const resultErrors = [];
   validateBatchResult(batch, expectedPaths, state, resultErrors);
   errors.push(...resultErrors.map(error => `round ${round.round}: ${error}`));
@@ -701,7 +721,7 @@ function validateAdjacentBatch(project, round, state, data, errors, policy = par
   if (logPath) errors.push(...validateAdjacentLog(project, batch, state, round.round));
 }
 
-function validateRoundRegression(project, round, errors, { requireCurrentHead = true, baseline = parseBaselinePolicy(project) } = {}) {
+function validateRoundRegression(project, round, errors, { requireCurrentHead = true, baseline = parseBaselinePolicy(project), failedAuditHead = null } = {}) {
   const gate = round?.regression_gate;
   if (!gate) {
     errors.push(`round ${round?.round}: 缺少 progressive full regression gate`);
@@ -733,7 +753,7 @@ function validateRoundRegression(project, round, errors, { requireCurrentHead = 
   }
   if ((gate.status !== "inconclusive" || gate.run.tested_commit) && gate.run.tested_commit !== gate.tested_commit) errors.push(`round ${round.round}: regression gate tested_commit 不一致`);
   if (gate.status !== "inconclusive" || gate.run.tested_commit) {
-    validateTestedCommit(baseline.git ?? commitChecks(project), gate.tested_commit, gate.tree_hash, `round ${round.round}: regression gate`, errors);
+    validateTestedCommit(baseline.git ?? commitChecks(project), gate.tested_commit, gate.tree_hash, `round ${round.round}: regression gate`, errors, failedAuditHead);
     if (requireCurrentHead && gitHead(project) !== gate.tested_commit) errors.push(`round ${round.round}: regression gate 已过期，必须在当前 HEAD 重跑`);
   }
   if (gate.status === "pass") {
@@ -783,7 +803,7 @@ function adjacentTestPaths(state, project) {
   return state.adjacent_registry.filter((entry) => !promoted.has(entry.test_path)).map((entry) => entry.test_path).sort();
 }
 
-function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1, policy = parseBaselinePolicy(project).policy, git = commitChecks(project)) {
+function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1, policy = parseBaselinePolicy(project).policy, git = commitChecks(project), failedAuditHead = null) {
   const batches = state.final_audit?.preflight_batches;
   const batch = (Array.isArray(batches) ? batches : []).find((item) => item?.attempt === attempt);
   // If audit findings exhausted the remaining budget, the preflight is historical.
@@ -820,7 +840,6 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
   const expected = historical ? audit?.full_evidence?.tested_commit
     : started ? state.final_audit.started_head : gitHead(project);
   if (batch.tested_commit !== expected) errors.push(historical ? "历史聚合批测必须对应当时的审计提交" : `final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
-  const failedAuditHead = started && audit?.status === "failed" ? state.final_audit.started_head : null;
   validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `final audit attempt ${attempt}`, errors, failedAuditHead);
   const resultErrors = [];
   validateBatchResult(batch, paths, state, resultErrors);
@@ -854,6 +873,9 @@ function parseImplementationEvidence(project, filename, expectedTreeHash = null,
   } else {
     if (run) errors.push(...validateFullRun(project, run, baseline.policy, "GREEN full evidence", expectedTreeHash));
     else errors.push("Reviewctl GREEN Evidence 缺少 full_suite 对象");
+  }
+  if (sameRunLog(project, (run || fastRun)?.log, baseline.policy.baselineLog)) {
+    errors.push("GREEN 必须使用本次独立运行的日志，不能复用 baseline full");
   }
   return { run, fastRun, qualityRun, evidence, policy: baseline.policy, errors };
 }
@@ -1050,6 +1072,7 @@ module.exports = {
   hasRunMarkers,
   sameEvidenceFile,
   sameRunLog,
+  findingLogs,
   validateBatchResult,
   validateAdjacentLog,
   adjacentReportPath,

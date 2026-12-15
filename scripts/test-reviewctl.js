@@ -1023,6 +1023,46 @@ test("prior-round deferred can be included without duplicating the finding", () 
   assert.equal(data.findings[0].deferred_review_round, 2);
 });
 
+for (const included of [false, true]) test(`prior-round deferred can become needs-evidence and be adjudicated again (included=${included})`, () => {
+  const project = makeProject();
+  init(project, 3);
+  const { evidence } = setupDeferredFinding(project);
+  const id = "R1-F001-PERF";
+  startAdjudication(project, 2);
+  if (included) {
+    write(project, `${evidence}/adjudication.md`, "**Status**: accepted\n");
+    write(project, "tests/review/reproductions/r1_f001_perf.test.js", "// formal repro\n");
+    run(project, ["record-deferred-review", "--id", id, "--action", "include", "--reason", "dependency ready"]);
+    run(project, ["advance", "--to", "repair"]);
+    write(project, `${evidence}/implementation-result.md`, "Blocked while rechecking the original evidence.\n");
+    run(project, ["record-implementation", "--id", id, "--status", "blocked", "--reason", "origin uncertain"]);
+    run(project, ["advance", "--to", "adjudication"]);
+  }
+  write(project, `${evidence}/adjudication.md`, "**Status**: needs-evidence\n");
+  const args = ["record-finding", "--id", id, "--role", "PERF", "--original-id", "PERF-001",
+    "--severity", "P2", "--decision", "needs-evidence", "--reproduced", "true",
+    "--reproduction-status", "reproduced", "--change-origin", "undetermined"];
+  run(project, args);
+  const { state, findings } = JSON.parse(run(project, ["status", "--json"]));
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].decision, "needs-evidence");
+  assert.equal(findings[0].needs_evidence_clarity, "origin_unknown");
+  assert.equal(findings[0].deferred_review_action, included ? "include" : null);
+  assert.equal(findings[0].deferred_review_round, included ? 2 : null);
+  assert.match(convergenceReasons(state, { max_rounds: 3 }, { findings }, "converged").join(), /origin_unknown/);
+  assert.match(String(run(project, [...args, "--deferred-review-action", "continue",
+    "--deferred-review-reason", "still uncertain"], { expectFail: true }).stderr), /needs-evidence/);
+  run(project, ["advance", "--to", "round_decision"]);
+  run(project, ["validate"]);
+  startAdjudication(project, 3);
+  write(project, `${evidence}/adjudication.md`, "**Status**: rejected\n");
+  run(project, ["record-finding", "--id", id, "--role", "PERF", "--original-id", "PERF-001",
+    "--severity", "P2", "--decision", "rejected", "--reproduced", "false",
+    "--reproduction-status", "not-reproduced", "--change-origin", "pre-existing"]);
+  run(project, ["advance", "--to", "round_decision"]);
+  run(project, ["validate"]);
+});
+
 test("prior-round deferred still needs counter-evidence after include and cannot_fix", () => {
   const project = makeProject();
   init(project, 3);
@@ -1239,6 +1279,10 @@ test("full happy path reaches converged", () => {
   run(project, ["advance", "--to", "adjudication"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"))).final_audit_attempt, 0);
   run(project, ["advance", "--to", "round_decision"]);
+  // A committed pure rename preserves the verified test. Losing the new file does not.
+  testPolicyFixtures.git(project, ["mv", "tests/app.test.js", "tests/renamed.test.js"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "rename a regression test"]);
+  run(project, ["validate"]);
   // Later rounds may change HEAD without invalidating historical verification.
   write(project, "README.md", "later round documentation\n");
   execFileSync("git", ["add", "README.md"], { cwd: project });
@@ -1250,6 +1294,15 @@ test("full happy path reaches converged", () => {
 
   const audit = ".review-evidence/round-2/final-audit/attempt-1";
   write(project, `${audit}/blind-scan.md`, "# Blind Scan\n\nreview_status: complete\nChecked the fixture contract.\n");
+  // A copied verification run from the earlier HEAD is not a fresh audit.
+  const verificationLog = path.join(project, evidence, "verification-full.log");
+  const runId = "c".repeat(32);
+  fs.writeFileSync(verificationLog, `COMMAND=node --test\nREVIEWCTL_BEGIN=${runId}\nEXIT_CODE=0\nREVIEWCTL_END=${runId}\n`);
+  testPolicyFixtures.writeAuditEvidence(project, audit);
+  fs.copyFileSync(verificationLog, path.join(project, audit, "output-full-suite.log"));
+  const reused = run(project, ["record-audit", "--attempt", "1", "--status", "complete",
+    "--new-issues", "0", "--auditor", "test-auditor"], { expectFail: true });
+  assert.match(String(reused.stderr), /独立运行/);
   testPolicyFixtures.writeAuditEvidence(project, audit);
   run(project, [
     "record-audit",
@@ -1283,7 +1336,7 @@ test("full happy path reaches converged", () => {
   run(project, ["validate"]);
   run(project, ["normalize"]);
   run(project, ["finalize", "--status", "converged"]);
-  const formalTest = path.join(project, "tests/app.test.js");
+  const formalTest = path.join(project, "tests/renamed.test.js");
   const formalContent = fs.readFileSync(formalTest);
   fs.unlinkSync(formalTest);
   run(project, ["validate"], { expectFail: true });
@@ -1615,6 +1668,23 @@ test("progressive round reuse accepts a verified finding's independent full run"
   write(project, evidence + "/verification-result.md", "# Verification\n**Final Verdict**: pass\n");
   run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-reason", "isolated fixture"]);
   run(project, ["advance", "--to", "round_decision"]);
+  const finding = JSON.parse(run(project, ["status", "--json"])).findings[0];
+  const reportFile = path.join(project, evidence, "verification-result.md");
+  const report = testPolicy.parseJsonSection(fs.readFileSync(reportFile, "utf8"), "Reviewctl Verification Evidence", "evidence").value;
+  const copy = ".review-evidence/round-1/copied-full.json";
+  write(project, copy, JSON.stringify({ full_suite: report.full_test_suite }));
+  assert.match(String(run(project, ["record-round-regression", "--status", "pass", "--evidence",
+    copy], { expectFail: true }).stderr), /独立日志/);
+  const originalGreen = fs.readFileSync(path.join(project, evidence, "implementation-result.md"), "utf8");
+  testPolicyFixtures.writeGreenEvidence(project, evidence, testPolicy.gitTree(project, "HEAD"));
+  const greenFile = path.join(project, evidence, "implementation-result.md");
+  const greenText = fs.readFileSync(greenFile, "utf8");
+  const green = testPolicy.parseJsonSection(greenText, "Reviewctl GREEN Evidence", "green").value;
+  const baselineLog = testPolicy.parseBaselinePolicy(project).policy.baselineLog;
+  fs.writeFileSync(greenFile, greenText.replace(green.full_suite.log, baselineLog));
+  assert.match(testPolicy.parseImplementationEvidence(project, greenFile, testPolicy.gitTree(project, "HEAD"),
+    { finding }).errors.join("\n"), /不能复用 baseline/);
+  fs.writeFileSync(greenFile, originalGreen);
   run(project, ["record-round-regression", "--reuse"]);
   const state = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8"));
   const gate = state.rounds[0].regression_gate;
@@ -2594,10 +2664,12 @@ test("a failed final audit can report INCOMPLETE", () => {
   assert.equal(state.overall_status, "incomplete");
 });
 
-test("a failed final audit keeps its preflight after amend but still requires the repair in history", () => {
+for (const mode of ["default", "progressive"]) test(`a failed final audit keeps its round gates and preflight after amend but still requires the repair in history (${mode})`, () => {
   const project = makeProject();
   const git = (...args) => testPolicyFixtures.git(project, args);
   init(project);
+  const baseline = path.join(project, ".review-evidence/baseline.md");
+  fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8").replace("Tiering mode: default", "Tiering mode: " + mode));
   const id = "R1-F001-FUNC";
   const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_audit" });
   run(project, ["advance", "--to", "repair"]);
@@ -2607,20 +2679,42 @@ test("a failed final audit keeps its preflight after amend but still requires th
   git("add", "src/fix.js", "tests/fix.test.js");
   git("commit", "-qm", "fix(review): " + id);
   const fix = git("rev-parse", "HEAD");
-  run(project, ["record-implementation", "--id", id, "--status", "fixed", "--commit", fix, "--test", "tests/fix.test.js"]);
+  testPolicyFixtures.writeGreenEvidence(project, evidence, testPolicy.gitTree(project, fix));
+  const implementation = path.join(project, evidence, "implementation-result.md");
+  const green = testPolicy.parseJsonSection(fs.readFileSync(implementation, "utf8"), "Reviewctl GREEN Evidence", "GREEN").value;
+  testPolicyFixtures.appendReport(project, evidence + "/implementation-result.md", "Reviewctl GREEN Evidence",
+    { ...green, risk_assessment: "normal" });
+  execFileSync(process.execPath, [CLI, "record-implementation", "--id", id, "--status", "fixed", "--commit", fix,
+    "--test", "tests/fix.test.js"], { cwd: project });
   run(project, ["advance", "--to", "verification"]);
   write(project, evidence + "/verification-result.md", "**Final Verdict**: pass\n");
   const paths = ["normal", "edge"].map(kind => `tests/review/verifications/r1_f001_audit_adjacent_${kind}.test.js`);
   for (const file of paths) write(project, file, "// adjacent\n");
   run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-test", paths[0], "--adjacent-test", paths[1]]);
-  run(project, ["advance", "--to", "round_decision"]);
-  startAdjudication(project, 2);
   write(project, "README.md", "release notes\n");
   git("commit", "-qm", "release notes", "--", "README.md");
   run(project, ["advance", "--to", "round_decision"]);
+  if (mode === "progressive") {
+    const fullSuite = testPolicyFixtures.fullSuite(project, ".review-evidence/round-1", testPolicy.gitTree(project, "HEAD"));
+    fullSuite.tested_commit = git("rev-parse", "HEAD");
+    writeJson(project, ".review-evidence/round-1/full-suite.json", { full_suite: fullSuite });
+    run(project, ["record-round-regression", "--status", "pass", "--evidence", ".review-evidence/round-1/full-suite.json"]);
+  }
+  startAdjudication(project, 2);
+  run(project, ["advance", "--to", "round_decision"]);
+  if (mode === "progressive") run(project, ["record-round-regression", "--reuse"]);
   run(project, ["advance", "--to", "final_audit"]);
+  const started = git("rev-parse", "HEAD");
+  const tree = testPolicy.gitTree(project, started);
   git("commit", "--amend", "-qm", "corrected release notes");
-  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /final audit attempt 1.*HEAD/);
+  assert.equal(testPolicy.gitTree(project, "HEAD"), tree);
+  const invalid = String(run(project, ["validate"], { expectFail: true }).stderr);
+  assert.match(invalid, /round 1: adjacent batch tested_commit/);
+  if (mode === "progressive") {
+    assert.match(invalid, /round 1: regression gate tested_commit/);
+    assert.match(invalid, /round 2: regression gate tested_commit/);
+  }
+  assert.match(invalid, /final audit attempt 1.*HEAD/);
   run(project, ["record-audit", "--attempt", "1", "--status", "failed", "--new-issues", "0", "--auditor", "audit"]);
   run(project, ["advance", "--to", "report"]);
   run(project, ["validate"]);

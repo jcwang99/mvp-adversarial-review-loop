@@ -62,6 +62,11 @@ run(project, ["render"]);
 const worktree = path.join(path.dirname(project), `${path.basename(project)}-candidate`);
 const otherWorktree = worktree + "-2";
 const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
+function seedRepairBaseline() {
+  const current = readState();
+  require("./lib/staged-baseline").captureStagedBaseline(project, current);
+  fs.writeFileSync(statePath, JSON.stringify(current));
+}
 const entry = id => readState().optimistic_repairs.find(item => item.finding_id === id);
 const start = (id, dir) => run(project, ["optimistic-start", "--id", id, "--worktree", dir, "--risk-assessment", "normal"]);
 const promote = id => run(project, ["optimistic-promote", "--id", id]);
@@ -234,11 +239,12 @@ assert.equal(entry(first).status, "discarded");
 // Seed the completed verification, then use the ordinary transition to the next repair.
 findings.findings[0].verification = "pass";
 fs.writeFileSync(findingsPath, JSON.stringify(findings));
-run(project, ["next-finding"]);
-assert.equal(readState().active_finding, second);
-const advanced = git(project, ["rev-parse", "HEAD"]);
 write(project, "user-work.txt", "in progress\n");
 git(project, ["add", "user-work.txt"]);
+run(project, ["next-finding"]);
+assert.equal(readState().active_finding, second);
+const repairBaseline = readState().repair_baseline_index;
+assert.ok(repairBaseline.files["user-work.txt"]);
 const dirtyIndex = git(project, ["write-tree"]);
 assert.throws(() => promote(second), /主工作树/);
 assert.equal(entry(second).status, "candidate_green");
@@ -251,6 +257,18 @@ assert.equal(entry(second).status, "candidate_green");
 assert.equal(git(project, ["diff", "--cached", "--name-only"]), "");
 findings.findings[1].severity = "P2";
 fs.writeFileSync(findingsPath, JSON.stringify(findings));
+// An unrelated commit after repair entry must not leave a staged candidate.
+commitFile(project, "README.md", "unrelated change\n");
+const advanced = git(project, ["rev-parse", "HEAD"]);
+const pendingCandidate = entry(second);
+assert.throws(() => promote(second), /HEAD.*advance --to adjudication.*advance --to repair --finding R1-F002-FUNC/);
+assert.deepEqual(entry(second), pendingCandidate);
+assert.deepEqual(readState().repair_baseline_index, repairBaseline);
+assert.equal(git(project, ["write-tree"]), git(project, ["rev-parse", "HEAD^{tree}"]));
+assert.equal(fs.existsSync(path.join(project, "other.js")), false);
+// After re-entering repair, an older candidate can still be promoted.
+seedRepairBaseline();
+assert.notEqual(entry(second).base_commit, advanced);
 promote(second);
 assert.equal(entry(second).promotion_head, advanced);
 assert.equal(entry(second).status, "promote_pending_commit");
@@ -274,6 +292,7 @@ commitFile(otherWorktree, "other.js", lines.replace("line 0", "candidate"));
 recordCandidate(second, otherWorktree);
 commitFile(project, "other.js", lines.replace("line 14", "main"));
 function assertRejected(status) {
+  seedRepairBaseline();
   const index = git(project, ["write-tree"]);
   assert.throws(() => promote(second), new RegExp(status));
   assert.equal(entry(second).status, status);

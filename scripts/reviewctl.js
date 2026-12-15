@@ -548,11 +548,9 @@ function commandRecordRoundRegression(flags) {
   };
   if (!reuse && run.log) {
     const previous = state.rounds.flatMap(item => [item.regression_gate, ...item.regression_gate_attempts]);
-    // A byte-for-byte copy of a runner log carries the same random run ID.
-    const knownHashes = [state.last_full_run?.log_sha256, ...previous.map(item => item?.log_sha256)];
-    const copied = knownHashes.includes(logHash) && /^REVIEWCTL_BEGIN=[0-9a-f]{32}$/m.test(readText(path.resolve(project, run.log)));
-    if (copied || previous.some(item => testPolicy.sameEvidenceFile(project, item?.run?.log, run.log) ||
-        (item?.evidence_file && testPolicy.sameEvidenceFile(project, item.evidence_file, inputRelative)))) {
+    const logs = [...previous.map(gate => gate?.run?.log), ...testPolicy.findingLogs(project, data)];
+    if (logs.some(log => testPolicy.sameRunLog(project, run.log, log)) ||
+        previous.some(item => testPolicy.sameEvidenceFile(project, item?.evidence_file, inputRelative))) {
       fail("轮末实跑需要新的独立日志和证据文件，已有运行只能通过 --reuse 引用");
     }
   }
@@ -634,9 +632,9 @@ function assertAuditCount(data, audit, context) {
 
 const DEFERRED_DECISIONS = { include: "accepted", continue: "deferred", reject: "rejected" };
 
-function needsDeferredReview(finding, round) {
+function needsDeferredReview(finding, round, decision = finding?.decision) {
   // A repair can return to adjudication after include changed the decision.
-  return finding && Number(finding.id.match(FINDING_ID)?.[1]) < round &&
+  return finding && decision !== "needs-evidence" && Number(finding.id.match(FINDING_ID)?.[1]) < round &&
     (finding.decision === "deferred" || finding.deferred_review_round === round);
 }
 
@@ -769,7 +767,7 @@ function commandRecordFinding(flags, { reuseDeferredReplay = false } = {}) {
   }
   const deferredReviewAction = stringFlag(flags, "deferred-review-action", { fallback: null });
   const deferredReviewReason = stringFlag(flags, "deferred-review-reason", { fallback: null });
-  const isPriorDeferred = needsDeferredReview(existingFinding, state.current_round);
+  const isPriorDeferred = needsDeferredReview(existingFinding, state.current_round, decision);
   if (isPriorDeferred) {
     if (!deferredReviewAction) {
       fail(`${id}: 复核更早轮次的 deferred 必须提供 --deferred-review-action include|continue|reject`);
@@ -785,6 +783,7 @@ function commandRecordFinding(flags, { reuseDeferredReplay = false } = {}) {
       fail(`${id}: deferred-review-action=${deferredReviewAction} 需要 --decision ${expectedDecision}`);
     }
   } else if (deferredReviewAction || deferredReviewReason) {
+    if (decision === "needs-evidence") fail("needs-evidence 请按实际证据登记，不传 deferred 复核参数");
     fail("--deferred-review-action/--deferred-review-reason 只能用于复核更早轮次的 deferred finding");
   }
 
@@ -1182,8 +1181,15 @@ function commandOptimisticPromote(flags) {
     fail(`${id}: ${reason}（${status}）`);
   }
 
+  const head = state.repair_baseline_index?.head;
+  function checkRepairHead() {
+    if (gitHead(project) !== head) {
+      fail(`进入 repair 后主 HEAD 已变化，保留 candidate_green 和原暂存基线。请先核对并保留用户改动，依次运行 advance --to adjudication 和 advance --to repair --finding ${id}，重放反例并复核风险后再提升`);
+    }
+  }
+
+  checkRepairHead();
   if (!projectClean(project, policy.layout)) fail("主工作树包含源代码用户改动；保留候选，待主工作树干净后重试");
-  const head = gitOutput(project, ["rev-parse", "HEAD"]);
   if (head !== entry.base_commit) {
     if (!gitCommitIsAncestor(project, entry.base_commit, head)) rejectCandidate("stale", "当前 HEAD 未继承候选基准");
     const merge = spawnSync("git", ["merge-tree", "--write-tree", "--no-messages", head, entry.candidate_commit], {
@@ -1205,7 +1211,7 @@ function commandOptimisticPromote(flags) {
     "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", entry.base_commit, entry.candidate_commit, "--",
   ], { cwd: project });
   if (!patch.length) fail("候选 commit 没有可应用的差异");
-  if (gitHead(project) !== head) fail("预演期间主 HEAD 发生变化；请在新 HEAD 重新检查反例后重试");
+  checkRepairHead();
   const apply = spawnSync("git", ["apply", "--index", "--whitespace=nowarn"], { cwd: project, input: patch, encoding: "utf8" });
   if (apply.error) throw apply.error;
   if (apply.status !== 0) rejectCandidate("conflict", "候选补丁应用失败：" + apply.stderr.trim());
@@ -1564,7 +1570,7 @@ function commandRecordAudit(flags) {
     if (gitHead(project) !== state.final_audit.started_head) {
       fail("终审开始后 HEAD 已变化，不能把两次提交的结果合并。无法完成原审计时登记 failed 并报告 INCOMPLETE");
     }
-    entry.full_evidence = auditEvidence(project, entry, errors, state.final_audit.started_head, state);
+    entry.full_evidence = auditEvidence(project, entry, errors, state.final_audit.started_head, state, data);
     if (errors.length) fail(errors.join("; "));
   }
   if (entry.full_evidence?.status !== "pass") state.last_full_run = null;

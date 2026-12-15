@@ -169,6 +169,8 @@
 
 沿用原 ID 和证据目录，逐项运行以下命令。`continue` 保留原处置计划和授权记录。`include` 沿用原复现报告、复现人和当时的授权凭据，不传 `--reproduced-by`。新挑战用 `--challenge-result` 登记，跳过必须挑战须有当前有效授权。重新复现或变更严重度时，用完整的 `record-finding` 参数并附 `--deferred-review-action`、`--deferred-review-reason`，主代理新复现须核对当前授权。
 
+证据不足需改判 `needs-evidence` 时，更新 `adjudication.md`，按 §2.4 用 `record-finding` 登记实际证据状态，省略 `--deferred-review-action` 和 `--deferred-review-reason`。已登记的复核结论保留为历史。若本轮已有复核结论且同轮查清证据，再次裁决时须同步更新复核结论和理由。
+
 ```text
 reviewctl record-deferred-review --id R1-F001-PERF --action continue --reason "依赖仍未就绪"
 reviewctl record-deferred-review --id R1-F002-REL --action include --reason "本轮可以修复"
@@ -177,7 +179,7 @@ reviewctl record-deferred-review --id R1-F003-FUNC --action reject --reason "独
 
 - 同步更新原 finding 的 `adjudication.md`：`include` 改为 `accepted`，`reject` 改为 `rejected`，`continue` 保持 `deferred`；`reject` 还必须在 `replay-review.md` 记录新的反证和唯一的 `**Status**: not-reproduced`。纳入 P0/P1 仍需挑战结论或明确授权。
 - `include` 后需要正式复现测试才能进入 repair。先检查 `<root>/reproductions/` 是否已有模板内 ID 为 `r{轮次}_f{编号}_*` 的复现文件；上一轮 accepted 的测试会保留，存在就直接复用，不要重新生成。仅当该文件确实不存在时，才从 finding 目录的 `reproduce.*` 恢复为 `<root>/reproductions/` 下的项目模板文件，或提供 `manual-steps.md`。不要清空 `<root>/` 中其他 finding 的测试。
-- 脚本在离开 adjudication 前检查：所有更早轮次的 deferred 必须有 `deferred_review_round = current_round`、合法 action 和理由；否则 `advance --to repair` / `--to round_decision` 会拒绝。
+- 离开 adjudication 前，更早轮次的 deferred 除已改判为 `needs-evidence` 外，必须有 `deferred_review_round = current_round`、与裁决一致的 action 和理由，否则 `advance --to repair` / `--to round_decision` 会拒绝。
 - 本轮新产生的 deferred 不要求本轮复核，从下一轮 adjudication 开始检查。
 
 ### 2.5 挑战（必须挑战范围）
@@ -235,7 +237,9 @@ reviewctl optimistic-record --id ID --candidate-commit SHA --test-status pass --
 reviewctl optimistic-promote --id ID
 ```
 
-基准相同时直接应用候选补丁。主 HEAD 前进时，CLI 用 `git merge-tree --write-tree` 预演合并。跨提交提升需要本地 Git 支持该命令，且相对新 HEAD 的文件路径、前后内容和文件模式均须与原补丁一致。主工作树有用户改动时保留 `candidate_green`，待其干净后重试。历史分叉或补丁变化记为 `stale`，合并或应用冲突记为 `conflict`。这两种情况转回正式修复，可参考原 worktree。
+进入本次 `repair` 后若主 HEAD 变化，CLI 在写入补丁前停止，保留 `candidate_green` 和原暂存基线。先核对并保留用户改动，依次运行 `reviewctl advance --to adjudication` 和 `reviewctl advance --to repair --finding ID`，在新 HEAD 重放反例并复核风险后再决定是否提升。
+
+候选基准与主 HEAD 相同时直接应用补丁。若主 HEAD 在进入本次 `repair` 前已前进，CLI 用 `git merge-tree --write-tree` 预演合并。跨提交提升需要本地 Git 支持该命令，且相对新 HEAD 的文件路径、前后内容和文件模式均须与原补丁一致。主工作树有用户改动时保留 `candidate_green`，待其干净后重试。历史分叉或补丁变化记为 `stale`，合并或应用冲突记为 `conflict`。这两种情况转回正式修复，可参考原 worktree。
 
 提升成功后补丁进入主工作树和暂存区，`promotion_head` 记录集成起点。按 §3.1 在集成后的代码上运行正式 GREEN 和质量门禁，执行 `guard-commit`、提交，再由独立代理验证正式提交。候选预检日志只对应候选 tree。
 
@@ -332,7 +336,7 @@ reviewctl optimistic-promote --id ID
 ### 6.2 第二阶段：定向复核
 
 - 第一阶段保存后，提供所有 accepted finding、未结的范围内 needs-evidence P0/P1、原始证据路径、修复测试路径和提交。
-- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。仅在本次终审已登记 `failed` 后，终审前聚合批测可引用已脱离当前 HEAD 历史的 `started_head`。原提交必须存在且 tree 与批测记录一致，修复提交仍须在当前 HEAD 历史中。
+- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。仅在本次终审已登记 `failed` 后，轮末 full、轮末相邻批测和终审前聚合批测可引用已脱离当前 HEAD 历史的 `started_head`。原提交必须存在且 tree 与各项记录一致，修复提交及其他历史证据仍须在当前 HEAD 历史中。
 - 要求逐项复核修复有效性、回归、测试覆盖、遗留风险。
 - 在 `targeted-review.md` 的 `## Reviewctl Audit Evidence` 小节内写一个 JSON 代码块，顶层 `full_suite` 沿用轮末格式，包含 `tested_commit`。日志固定为本 attempt 的 `output-full-suite.log`。full 失败且发现新问题时记录 `fail`、实际非零退出码并转裁决；收敛要求最近一次终审 full 通过。
 - `blind-scan.md` 和 `targeted-review.md` 各在正文单独写一行 `review_status: complete`，缺口未补齐时按实际填 `partial` 或 `blocked`。两阶段均完成后运行 `reviewctl record-audit --attempt K --status complete --new-issues N --auditor NAME` 记录结果；审计代理身份写入 state 和 `blind-scan.md`。审计无法完成时可用 `--status failed` 记录（不要求两份报告），随后从 `final_audit` 进入 `report` 并 `finalize --status incomplete`；已记录的 attempt 不能覆盖。登记后按 CLI 提示显式运行 `advance --to report`（失败或无新问题）或 `advance --to adjudication`（完成且有新问题）。

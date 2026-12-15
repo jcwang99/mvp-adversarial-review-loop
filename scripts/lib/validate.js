@@ -353,6 +353,24 @@ function validateReplayEvidence(project, evidenceDir, label, errors, expectedSta
   }
 }
 
+// A later committed, content-identical rename preserves the original evidence.
+// Only pay for rename detection when a verified test disappears.
+function renamedTest(project, finding, file, layout, git) {
+  if (finding.verification !== "pass") return false;
+  const report = path.join(project, finding.evidence_dir, "verification-result.md");
+  if (!exists(report)) return false;
+  const evidence = testPolicy.parseJsonSection(fs.readFileSync(report, "utf8"), "Reviewctl Verification Evidence", "verification").value;
+  const commit = (evidence?.full_test_suite || evidence?.regression)?.tested_commit;
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit) || !git.inHistory(commit)) return false;
+  const changes = gitNameOnlyPaths(project, ["diff", "--find-renames=100%", "--diff-filter=R", "--name-status", "-z", commit, "HEAD", "--"]);
+  for (let i = 0; i < changes.length; i += 3) {
+    const target = changes[i + 2];
+    if (changes[i] === "R100" && changes[i + 1] === file && isFormalTestFile(target, layout) &&
+        fs.lstatSync(path.join(project, target), { throwIfNoEntry: false })?.isFile()) return true;
+  }
+  return false;
+}
+
 function validateFindingFiles(project, finding, errors, state, layout = testPolicy.readLayout(project), git = commitChecks(project)) {
   const label = finding.id;
   const evidenceDir = path.resolve(project, finding.evidence_dir || "");
@@ -496,7 +514,7 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
     if (!inside(project, path.resolve(project, testFile))) {
       errors.push(`${label}: 测试路径越界：${testFile}`);
     } else if (!fs.lstatSync(path.resolve(project, testFile), { throwIfNoEntry: false })?.isFile()) {
-      errors.push(`${label}: 测试文件不存在：${testFile}`);
+      if (!renamedTest(project, finding, normalized, layout, git)) errors.push(`${label}: 测试文件不存在：${testFile}`);
     } else if (!isFormalTestFile(normalized, layout)) {
       errors.push(`${label}: 不是正式测试文件：${testFile}`);
     } else if (!gitTracks(project, normalized)) {
@@ -707,7 +725,7 @@ function validateRoundCandidates(project, round, data, errors, currentRound = nu
   }
 }
 
-function auditEvidence(project, attempt, errors, requiredCommit, state, baseline = testPolicy.parseBaselinePolicy(project)) {
+function auditEvidence(project, attempt, errors, requiredCommit, state, data, baseline = testPolicy.parseBaselinePolicy(project)) {
   const git = baseline.git ?? commitChecks(project);
   const label = "audit attempt " + attempt.attempt;
   const dir = path.join(EVIDENCE, "round-" + attempt.round, "final-audit", "attempt-" + attempt.attempt);
@@ -759,7 +777,7 @@ function auditEvidence(project, attempt, errors, requiredCommit, state, baseline
   const previous = state.final_audit.attempts.filter(item => item.attempt < attempt.attempt && item.full_evidence)
     .map(item => path.join(EVIDENCE, `round-${item.round}`, "final-audit", `attempt-${item.attempt}`, "output-full-suite.log"));
   const earlierRuns = state.rounds.flatMap(round => [round.regression_gate, ...round.regression_gate_attempts]);
-  if ([baseline.policy.baselineLog, ...previous, ...earlierRuns.map(gate => gate?.run?.log)]
+  if ([baseline.policy.baselineLog, ...previous, ...earlierRuns.map(gate => gate?.run?.log), ...testPolicy.findingLogs(project, data)]
       .some(prior => testPolicy.sameRunLog(project, log, prior))) {
     errors.push(label + ": 终审 full 必须使用本次独立运行的日志");
   }
@@ -795,7 +813,7 @@ function validateAudits(project, state, errors, data, baseline) {
     auditors.add(attempt.auditor);
     if (attempt.status === "complete") {
       const forReport = state.current_phase === "report" && attempt.attempt === state.final_audit_attempt;
-      const evidence = auditEvidence(project, attempt, errors, null, state, baseline);
+      const evidence = auditEvidence(project, attempt, errors, null, state, data, baseline);
       if (evidence && data) {
         const findings = data.findings.filter((finding) => finding.source === "final-audit" && finding.audit_attempt === attempt.attempt);
         const recordedIds = new Set(findings.flatMap((finding) => finding.original_ids));
@@ -835,6 +853,9 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
   // Read the baseline logs once per validation. Recheck on the next command.
   const git = commitChecks(project);
   const baseline = { policy: baselinePolicy, errors: [], git };
+  const currentAudit = state.final_audit.attempts.find(attempt => attempt.attempt === state.final_audit_attempt);
+  const failedAuditHead = ["final_audit", "report"].includes(state.current_phase) && currentAudit?.status === "failed"
+    ? state.final_audit.started_head : null;
   const hasBaseline = exists(baselinePath);
   const layout = baselinePolicy?.layout;
   try {
@@ -856,16 +877,16 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
       validateRoundCandidates(project, round, data, errors, state.current_round);
       const atDecision = round.round === state.current_round && state.current_phase === "round_decision";
       if (baselinePolicy?.tieringMode === "progressive" && (!atDecision || round.regression_gate)) {
-        testPolicy.validateRoundRegression(project, round, errors, { requireCurrentHead: atDecision, baseline });
+        testPolicy.validateRoundRegression(project, round, errors, { requireCurrentHead: atDecision, baseline, failedAuditHead });
         if (!atDecision && round.regression_gate?.status !== "pass") errors.push(`round ${round.round}: 历史轮次缺少通过的 full regression gate`);
       }
       if (round.round !== state.current_round || !["verification", "round_decision"].includes(state.current_phase)) {
-        testPolicy.validateAdjacentBatch(project, round, state, data, errors, baselinePolicy, git);
+        testPolicy.validateAdjacentBatch(project, round, state, data, errors, baselinePolicy, git, failedAuditHead);
       }
     }
   }
   if (["final_audit", "report"].includes(state.current_phase) && state.final_audit_attempt > 0) {
-    testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy, git);
+    testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy, git, failedAuditHead);
   }
   validateAudits(project, state, errors, data, baseline);
 
