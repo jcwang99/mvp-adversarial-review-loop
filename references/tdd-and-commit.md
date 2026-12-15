@@ -9,13 +9,13 @@
 ## 实现代理任务模板
 
 ```text
-你是唯一的实现代理，只处理 finding [标准 ID，如 R1-F001-SEC]。
+你只处理 finding [标准 ID，如 R1-F001-SEC]。
 现状与证据：[主代理裁决]
 必须重现的反例：[完整前提、步骤和期望/实际]
 原始反例证据路径：[.review-evidence/round-[N]/R[N]-F[XXX]-[CAT]/ 中的 reproduce.* 或 manual-steps.md]（使用主代理分配的标准 ID）
 验收断言：[可测试的行为]
 允许改动：[文件/模块]
-必须运行：[focused 测试（RED）、按 baseline tiering mode 执行 GREEN（fast 或 full）、静态或安全检查]
+本次任务：[正式修复按下文执行 RED、GREEN、质量检查和 guard-commit；bounded 候选仅按阶段手册 §3.0 执行候选任务，交付候选 SHA、变更路径和预检日志]
 禁止：[用户已有改动、无关重构、真实外部写入]
 
 ## 运行约定
@@ -24,7 +24,7 @@
 - 若需要验证修复前后状态对比的临时数据，可放在：.review-evidence/round-[N]/_testdata/impl-[finding-id]/
 - RED、GREEN 和质量检查各保存到本 finding 的独立日志，遵循通用交接中的实跑日志规则。
 
-## 输出约定
+## 正式修复输出约定
 - 完整实现报告写入：.review-evidence/round-[N]/[标准 ID]/implementation-result.md
 - 完整命令输出按每次执行分别写入 .review-evidence/round-[N]/[标准 ID]/ 下的新日志
 - 返回修复摘要、命令与退出状态摘要、证据路径、提交哈希和未解决问题
@@ -47,6 +47,8 @@
 | `already_fixed` | 允许 `not_run` | 默认在当前 HEAD 重跑 full；普通风险 P2/P3 在 default/progressive 下，历史修复是已通过 full 的 baseline HEAD 的祖先且例外证据齐全时，可运行修复后反例和 impacted |
 | `prepared` | 允许 `not_run` | 不走 pass，按 `blocked_by_user_changes` 记录 |
 | `blocked` / `cannot_fix` | 允许 `not_run` | 不 pass，登记 unresolved |
+
+若当前 HEAD 已通过反例，先核对原 RED、修复历史和覆盖同一断言的正式测试。确认 `already_fixed` 后无需再造提交。在实现报告引用原 RED，记录当前 GREEN 观察和未运行的门禁。主代理用 `record-implementation --id ID --status already_fixed --test PATH` 登记，能定位历史修复时附 `--commit SHA`。正式测试须已跟踪且暂存区、工作区均与 HEAD 一致，确实无法自动化时改用 `--manual` 并写明 Manual 步骤。独立验证按上表执行，缺历史 SHA 时不能用基线例外。
 
 ## RED-GREEN 循环与正式回归测试
 
@@ -95,7 +97,7 @@
 3. **回归检查**：GREEN 门禁已覆盖其声明的测试范围；这里运行类型检查、lint、构建和适用的安全扫描
    - 高风险变更在验证阶段按“测试范围分级”重跑 full
    - 记录跳过项、失败项和环境限制，不把未执行写成通过
-   - 后续 findings 的修复会自动检查之前的修复（因为正式回归测试属于全量测试套件）
+   - 核对 fast 实际覆盖的回归用例，未覆盖的正式测试由轮末 full 检查。
 
 ## 工作区与暂存隔离
 
@@ -130,12 +132,8 @@
      - 通过相同的 GREEN、质量检查和 `guard-commit` 后提交，由主代理登记 `fixed`
      - 在 implementation-result.md 记录："工作区冲突已通过分块暂存解决"
    - **不能安全分块**：
-     - 先用 `reviewctl record-implementation --id [ID] --status prepared --reason "user changes conflict"` 记录准备好的修复
-     - 再用 `reviewctl record-verification --id [ID] --status blocked_by_user_changes` 记录手工合并状态
-     - 最终报告和 `reviewctl coverage` 会统计这类 finding
-     - **可能导致 CONVERGED_WITH_MANUAL_MERGE**：这类 finding 在最终报告中单独章节披露，作为"需要用户手工合并的修复"
-     - 在 adjudication.md 中添加字段：`merge_conflict: true`, `user_changes_files: [列表]`, `chunk_attempt_result: "<git add -p 的具体失败原因>"`
-     - 实现代理必须在 implementation-result.md 提供详细的手工合并建议（见下方"手工合并建议要求"）
+      - 实现代理先在 `implementation-result.md` 保存 RED 和下列建议，使用二级标题 `## Manual Merge Guidance`，供最终报告提取。
+      - 主代理在 `adjudication.md` 记录冲突文件和分块结果，按阶段手册 §3.1 在 `repair` 内依次登记 `prepared` 和 `blocked_by_user_changes`。恢复时只补缺少的登记。
 
 4. **手工合并建议要求**（blocked_by_user_changes 时必须提供）：
    - **冲突文件列表**：所有无法安全暂存的文件
@@ -186,12 +184,12 @@ fix(review): [ID] concise behavior being corrected
 - 修复后测试仍失败：区分代码失败、测试错误和环境故障，保留原始输出；最多做有理由的修正，不以无限重试代替诊断。
 - GREEN 门禁失败：暂停后续低优先级 finding，判断是否为回归；必要时创建更高优先级 finding。progressive 的轮末 full 失败则保留门禁证据，重新进入 adjudication；修复后对新 HEAD 重跑。
 - 需要架构改动、破坏性迁移、真实凭据或生产数据：停止并请求主代理确认范围；不得擅自扩大任务。
-- 确认当前轮无法修复：运行 `record-implementation --status cannot_fix --reason TEXT`；环境/依赖阻塞用 `--status blocked --reason TEXT`。随后由主代理决定 `next-finding`、`advance --to round_decision` 或 `advance --to adjudication` 重新裁决。
+- 当前轮无法修复或环境阻塞时，先保存实现报告，由主代理按阶段手册 §3.1 登记 `cannot_fix` 或 `blocked`。CLI 同时标记 unresolved。
 - 修复无法安全隔离用户改动：不提交，给出最小人工操作建议和阻塞证据。
 
 ## 主代理验收清单
 
-只有全部满足才进入修复验证：
+新提交的 `fixed` 按下列清单验收。`already_fixed` 按上文核对历史和测试后直接交独立验证。
 
 - RED 阶段失败证据与原始反例一致。
 - **复现测试已复制到项目正式测试文件**；手工 finding 已添加可行的自动化回归测试，或使用 `--manual` 记录无法自动化的理由、已尝试的相邻可测路径、以及修复前后手工执行证据。

@@ -153,9 +153,9 @@
 | `accepted` | 在本轮修复；必须验证，否则阻塞收敛 |
 | `deferred` | P2/P3 可推迟修复，不阻塞本轮收敛；范围内 P0/P1 `deferred` 视为未解决并阻塞最终收敛。所有 deferred 都必须记录原因和后续处置，并在最终报告披露 |
 | `rejected` | 不修；必须有明确反证 |
-| `needs-evidence` | 尚未决定；缺少复现证据或前提不明确 |
+| `needs-evidence` | 尚未决定，缺少复现证据、前提或来源依据 |
 
-- 每条 finding 在 `adjudication.md` 记录 `change_origin: regression | pre-existing | undetermined`；无法确定时 decision 必须是 `needs-evidence`，不能 accepted/deferred/rejected。
+- 每条 finding 在 `adjudication.md` 记录 `change_origin: regression | pre-existing | undetermined`。来源未明时登记 `needs-evidence`。已独立复现就保留重放证据，传 `--reproduced true --reproduction-status reproduced --change-origin undetermined`，CLI 自动记为 `origin_unknown`。P0/P1/P2 的来源查清并重新裁决前不能收敛。尚未复现的 P2/P3 按实际选 `blocked` 或 `not_run`，另填 `--needs-evidence-clarity clear_claim_lacking_env|unclear_claim`。
 - reproduced 且范围/契约相符：accepted。P0/P1 优先；P2 默认本轮 accepted，确因资源限制推迟时必须改为 deferred；P3 一般 deferred。
 - reproduced 但范围不符或影响低于声称：修订 severity/claim 后 deferred，或降级后 accepted。
 - not-reproduced 且有明确反证：rejected，写明理由和反证路径。
@@ -281,19 +281,15 @@ reviewctl optimistic-promote --id ID
 
 ### 5.2 决策
 
-1. 确认本轮所有 accepted findings 已终结。
-2. `reviewctl advance` 在进入 `round_decision` 时自动设置 `rounds_consumed = current_round` 并重算 `can_trigger_new_round`。
-3. `progressive` 要求每轮有当前 HEAD 的 full 证据。当前轮已登记有效 pass 时直接核对相邻计划。若运行时、依赖、环境变量、外部服务或数据、长测资源条件均与原运行相同，且没有新失败、flaky 或要求现场重跑的验证目标，先用 `reviewctl record-round-regression --reuse`。它只引用最近登记的成功 full（结构化基线、验证代理的 full、或实跑的轮末 full），复核 HEAD、产品工作区、baseline、证据与日志哈希。Git 之外的输入由主代理核实。条件不明、命令拒绝或没有记录时，在干净的当前 HEAD 实跑一次 full，并用 `record-round-regression --status pass|fail --evidence FILE` 登记，每次实跑分配独立日志和 JSON，保留历次尝试。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞进入 adjudication。
-4. 按 §5.3 完成本轮相邻批测，再检查进入最终审计的条件。
-   - 提前收敛：至少完成两轮且最近连续 `clean_rounds` 轮（默认 2）未新增范围内 P0/P1/P2。达到条件优先终审，`max_rounds` 是上限。
-   - 达到上限：完成 `max_rounds` 轮。
-5. 分支：
-   - 不满足且 `can_trigger_new_round = true`：`reviewctl advance --to review`。
-   - 满足：若 `reviewctl adjacent-plan --scope all` 有路径，运行其输出命令并保存日志，再执行 `reviewctl record-final-adjacent-batch --attempt K ...`。全历史测试通过且证据验证后，执行 `reviewctl advance --to final_audit`。每次重入终审都按新的 HEAD 和 attempt 重跑；最多 3 次。
-   - 本次终审新报告的候选全部裁决且无 accepted 时，按 §6.3 进入 `report` 并核对收敛门禁。若有新 accepted 且仍有常规轮及审计 attempt 预算，须开新常规轮再终审。若有新 accepted 但没有补评预算或审计尝试已达 3 次：`reviewctl advance --to report`，再 `finalize --status incomplete`。
-6. finding 的未解决验证阻塞（inconclusive，不含 blocked_by_user_changes）不阻止最终审计执行，但使最终结论只能为 INCOMPLETE；终审前聚合批测仍必须通过。运行 `reviewctl validate` 检查。
-
-提前收敛判定口径：被筛除或去重的候选、最终 rejected 的 finding 不算；P3 不算。
+1. 所有 accepted 项终结后 `advance --to round_decision`。CLI 结算轮次与预算，先查 `status --json` 的 `next_action`。
+2. `progressive` 每轮要求当前 HEAD 的 full 证据。已有有效 pass 就跳过登记。运行时、依赖、环境变量、外部服务、数据及长测条件均未变，且无新失败、flaky 或现场重跑要求时，先 `record-round-regression --reuse`。CLI 核对最近成功的 full（结构化基线、验证或轮末实跑）的 HEAD、产品工作区、baseline、证据及日志哈希。主代理核实 Git 之外的输入。
+   - 不能复用时，在干净的当前 HEAD 实跑一次 full。用独立日志和 JSON 登记 `record-round-regression --status pass|fail --evidence FILE`。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞回裁决。
+3. 按 §5.3 完成本轮相邻批测。相邻批测失败或阻塞会归档当前轮已通过的 full，清除复用资格。先解决阻塞、重测相邻计划，再补缺失的门禁。
+4. 选择下一步。
+   - `final_audit.reentry_pending=true` 时优先按 §6.3 决定补评、重新终审或收尾。补评完成后直接重新终审，无需重新累计安静轮次。
+   - 常规路径达到 `max_rounds`，或已完成至少两轮且最近连续 `clean_rounds` 轮（默认 2）未新增范围内 P0/P1/P2，优先终审。筛除、去重、最终 rejected 和 P3 不计入新增。其余情况 `advance --to review`。
+5. 仅在确定进入终审时执行 §5.3 的全历史聚合。计划为空或批测通过后 `advance --to final_audit`。每次重入按新 attempt 执行，最多 3 次。
+6. 已登记未解决的验证 `inconclusive` 不阻止终审，但只能以 INCOMPLETE 收尾。本轮相邻批测阻塞应先处理，仍需带阻塞终审时也须通过全历史聚合，结论同样只能为 INCOMPLETE。
 
 ### 5.3 相邻批测与终审前聚合
 

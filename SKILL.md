@@ -95,12 +95,12 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 
 ## 5. 收敛判定
 
-**进入终审的轮次条件**满足其一即可。常规评审已完成 `max_rounds` 轮，或从第 2 轮起最近连续 `clean_rounds` 轮均无新的范围内 P0/P1/P2。达到条件后优先进入终审。进入前按阶段手册 §5 核对轮末门禁。筛除、去重、最终 rejected 的候选和 P3 均不计入新增数。
+**首次终审**满足下列轮次条件之一即可。常规评审已完成 `max_rounds` 轮，或从第 2 轮起最近连续 `clean_rounds` 轮均无新的范围内 P0/P1/P2。达到条件后优先进入终审。终审发现新问题时按阶段手册第 6.3 节补评，补评完成后直接重新终审。进入前按阶段手册 §5 核对轮末门禁。筛除、去重、最终 rejected 的候选和 P3 均不计入新增数。
 
 **两种收敛状态必须同时满足以下条件。**
 
 1. 至少完成两轮常规评审。每一轮均已通过适用的回归门禁和当轮相邻批测，最近一次终审前的全历史聚合已通过，批测发现的问题已登记并处置。相邻测试清单为空时按 §5.3 跳过对应批测。
-2. 范围内 P0/P1 均已裁决，无 `deferred` 或 `needs-evidence` 遗留。无 `unclear_claim` 的 P2 `needs-evidence`，无未解决的验证 `inconclusive`。已验证的 `fixed` 修复均已进入 Git 历史。
+2. 范围内 P0/P1 均已裁决，无 `deferred` 或 `needs-evidence` 遗留。P2 `needs-evidence` 仅允许 `clear_claim_lacking_env`，无未解决的验证 `inconclusive`。已验证的 `fixed` 修复均已进入 Git 历史。
 3. 调整后反例覆盖率至少为 80%。调整后分母为 0 时，先核对候选均已处理，再用 `finalize --ack-empty-coverage` 显式确认。
 4. 最近一次终审已完成盲扫和定向复核，报告的候选已逐项裁决，该次无新 `accepted`。终审结构化凭据 `full_evidence` 中，完整测试结果 `status` 与审计总评 `overall_status`（取自 `targeted-review.md` 的 `Overall Status`）均须为 `pass`。
 

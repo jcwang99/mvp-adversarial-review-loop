@@ -10,8 +10,8 @@
 | review | 每个 `new-inbox` 返回目录交付 `handoff.json`，零发现用 `findings: []`。3–6 个角色，至少 3 个实际检查。直接 `advance --to adjudication`。 |
 | adjudication | 核对来源和独立重放。`record-finding` 登记标准 ID。上一轮及更早的 deferred 逐条 `record-deferred-review --id ID --action continue\|include\|reject --reason TEXT`。include/reject 同步原裁决，reject 需要新反证。 |
 | repair | 从裁决或验证阶段用 `advance --to repair --finding ID` 选待修项。已在 repair 且当前项终结时用 `next-finding --finding ID`。提交前 `guard-commit`，提交后 `record-implementation`，再 `advance --to verification`。 |
-| verification | 独立代理验证，主代理 `record-verification`。失败重修当前项，阻塞按[阶段手册 §4](phase-playbooks.md)处理。全部终结后 `advance --to round_decision`。 |
-| round_decision | progressive 先查 full 复用。执行本轮相邻计划。达到阈值或上限后执行终审聚合计划，再 `advance --to final_audit`。空计划跳过。 |
+| verification | 主代理用 `record-verification` 登记独立验证结果，再转移阶段。失败重修须重新登记实现，阻塞按[阶段手册 §4](phase-playbooks.md)处理。全部终结后 `advance --to round_decision`。 |
+| round_decision | progressive 先查 full 复用。执行本轮相邻计划。首次达阈值、到上限或终审补评完成后执行终审聚合计划，再 `advance --to final_audit`。空计划跳过。 |
 | final_audit | 盲扫落盘后同会话定向复核并独立 full。`record-audit` 后按输出显式 `advance --to adjudication` 或 `advance --to report`。部分结果无法补齐时登记 failed。 |
 | report | 只在此阶段 `finalize`。证据不足时报告 incomplete。 |
 
@@ -26,11 +26,11 @@
 - **Reviewctl Replay Evidence** 记录 `tested_commit`、`tested_tree_hash`、`test_path`、`test_sha256`、`command` 和数值 `exit_status`。人工项将本 finding 的 `manual-steps.md` 与哈希配对，使用 `"command":"manual","exit_status":null`。纯 Markdown 人工修复在守卫和实施登记时均加 `--manual`。
 - **Reviewctl GREEN Evidence** 记录 `quality_checks` 与 `full_suite`。progressive 普通 P2/P3 可用 `fast_suite`，附 `fast_profile` 与 `risk_assessment`。命令复制 baseline 对应值。记录实际 `status`、`exit_status`、`run_location`、`log`、测试计数和增减原因。`workspace_clean_before/after` 均须是布尔值 true，不能用未隔离的改动冒充干净工作区。
 - **核对 tree**。测试前后 `tree_hash_before` 和 `tree_hash_after` 相同。提交守卫比对 `git write-tree`，登记 fixed 比对 `git rev-parse "<修复提交>^{tree}"`。格式化改变被测内容时重新验证受影响的门禁。
-- **Reviewctl Verification Evidence** 使用当前 HEAD。`regression` 记录实际范围、命令、日志、提交、tree 和计数。impacted 附影响路径、目标和依赖闭包，full 附 `full_test_suite`。无法生成两个相邻测试时写 `--adjacent-reason`。
+- **Reviewctl Verification Evidence** 使用当前 HEAD。`regression` 记录实际范围、命令、日志、提交、tree 和计数。impacted 附影响路径、目标和依赖闭包。full 附 `full_test_suite`，两处字段须一致。无法生成两个相邻测试时写 `--adjacent-reason`。
 - **Reviewctl Audit Evidence** 在 `targeted-review.md` 记录本 attempt 的 `full_suite`、`tested_commit` 和独立日志 `output-full-suite.log`，另写唯一的 `Overall Status`。
 
 ## 测试日志和相邻批测
 
-1. 每次执行用 `run-logged --log <新路径> --command "<完整命令>"`，质量检查加 `--quality`。登记时引用 `.review-evidence/` 内的原始日志，核对开头的 `COMMAND=`（质量用 `QUALITY_COMMAND=`）、末尾的 `EXIT_CODE=` 和配对的 `REVIEWCTL_BEGIN/END`。终端截断读原日志。计数按实际用例核对。
+1. 每次执行用 `run-logged --log <新路径> --command "<完整命令>"`，质量检查加 `--quality`。登记时引用 `.review-evidence/` 内的原始日志，核对开头的 `COMMAND=`（质量用 `QUALITY_COMMAND=`）、末尾的 `EXIT_CODE=` 和配对的 `REVIEWCTL_BEGIN/END`。终端截断读原日志。复制或改名仍属同次运行。计数按实际用例核对。
 2. `adjacent-plan --scope round` 对应 `record-adjacent-batch`，`--scope all` 对应 `record-final-adjacent-batch --attempt K`。原样执行并登记计划的 `command`。`--log` 用本次独立日志，例如 `adjacent-1.log`。CLI 自动写 `adjacent-batch.md` 和 `log_sha256`，禁止把生成报告传给 `--log`。
 3. 按[项目测试契约](evidence-structure.md#项目测试契约)填写 `Review test root`、`Test file patterns` 和相邻命令。`{test_paths}` 传相对路径，`{test_stems}` 传去掉最后一个扩展名的文件名。需逐个选取目标时在 `Adjacent selector flag` 填单个重复选项。无法一一映射时使用项目脚本。

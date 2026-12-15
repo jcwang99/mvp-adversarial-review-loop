@@ -388,6 +388,26 @@ test("round full evidence rejects a fast command log before the result can be re
   assert.equal(p.readState().rounds[1].regression_gate.reused_from, "round-2");
 });
 
+test("a failed adjacent preflight retires a prior full pass even after a green retry", t => {
+  const p = project(t);
+  const baseline = path.join(p.root, ".review-evidence/baseline.md");
+  fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8").replace("Tiering mode: default", "Tiering mode: progressive"));
+  const dir = ".review-evidence/round-2";
+  const suite = fixtures.fullSuite(p.root, dir, policy.gitTree(p.root, "HEAD"));
+  suite.tested_commit = p.git("rev-parse", "HEAD");
+  p.write(dir + "/full.json", JSON.stringify({ full_suite: suite }));
+  p.cli("record-round-regression", "--status", "pass", "--evidence", dir + "/full.json");
+  const run = p.execute("all");
+  p.write(dir + "/failed.log", "COMMAND=" + run.command + "\nEXIT_CODE=1\n");
+  p.record({ ...run, log: dir + "/failed.log", exit: 1, failedCount: 1 });
+  p.record(run);
+  const state = p.readState();
+  assert.equal(state.rounds[1].regression_gate, null);
+  assert.equal(state.rounds[1].regression_gate_attempts.at(-1).status, "pass");
+  assert.match(state.next_action, /登记本轮 full/);
+  assert.throws(() => p.cli("record-round-regression", "--reuse"), /没有可复用/);
+});
+
 test("a failed full cannot be overwritten with an earlier successful run", t => {
   const p = project(t);
   const baseline = path.join(p.root, ".review-evidence/baseline.md");
@@ -482,8 +502,15 @@ test("a final aggregate needs its own run even if the round had the same paths a
   for (const finding of data.findings) finding.adjacent_round = 2;
   p.save(state, data);
   const round = p.execute("round");
+  const token = "1234".repeat(8);
+  const raw = fs.readFileSync(path.join(p.root, round.log), "utf8");
+  p.write(round.log, raw.replace("\n", "\nREVIEWCTL_BEGIN=" + token + "\n") + "REVIEWCTL_END=" + token + "\n");
   p.recordRound(round);
   assert.throws(() => p.record(round), /独立.*日志/);
+  const copy = ".review-evidence/copied.log";
+  fs.copyFileSync(path.join(p.root, round.log), path.join(p.root, copy));
+  assert.throws(() => p.record({ ...round, log: copy }), /独立.*日志/);
+  assert.throws(() => p.recordRound({ ...round, log: copy }), /新的 --log/);
   assert.equal(p.readState().final_audit.preflight_batches.length, 0);
   const final = p.execute("all");
   p.record(final);
@@ -514,4 +541,97 @@ test("independent full verification cannot use its baseline or GREEN log", (t) =
     fixtures.appendReport(p.root, path.relative(p.root, report), "Reviewctl Verification Evidence", evidence);
     assert.match(check().join("; "), /独立.*日志/);
   }
+});
+
+test("evidence consistency: full regression describes the same run as full_test_suite", (t) => {
+  const p = project(t);
+  const dir = ".review-evidence/round-2/R2-F001-FUNC";
+  const tree = policy.gitTree(p.root, "HEAD");
+  const finding = { severity: "P1", implementation_status: "fixed", commit: p.git("rev-parse", "HEAD") };
+  fixtures.writeGreenEvidence(p.root, dir, tree);
+  fixtures.writeVerificationEvidence(p.root, dir, finding);
+  const file = dir + "/verification-result.md";
+  const report = path.join(p.root, file);
+  const heading = "Reviewctl Verification Evidence";
+  const evidence = policy.parseJsonSection(fs.readFileSync(report, "utf8"), heading, heading).value;
+  const check = (fields) => {
+    const regression = { ...evidence.regression, ...fields };
+    fixtures.appendReport(p.root, file, heading, { ...evidence, regression });
+    return policy.validateVerificationEvidence(p.root, finding, {}, report, tree);
+  };
+  assert.deepEqual(check({}), []);
+  assert.match(check({ exit_status: 1 }).join(), /exit_status/);
+  assert.match(check({ command: "node --test tests/unit.js" }).join(), /command/);
+  const test_counts = { total: 2, passed: 1, failed: 0, skipped: 1 };
+  assert.match(check({ test_counts }).join(), /test_counts/);
+  assert.match(check({ tested_commit: "a".repeat(40) }).join(), /tested_commit/);
+  for (const key of ["tree_hash_before", "tree_hash_after"]) {
+    assert.match(check({ [key]: "b".repeat(40) }).join(), new RegExp(key));
+  }
+  assert.match(check({ command: 1 }).join(), /command/);
+  p.git("commit", "--allow-empty", "-qm", "new HEAD, same tree");
+  assert.match(check({}).join(), /tested_commit.*HEAD/);
+  assert.deepEqual(policy.validateVerificationEvidence(p.root, finding, {}, report, null, { historical: true }), []);
+});
+
+test("evidence consistency: impacted verification needs an independent run even for identical commands", (t) => {
+  const p = project(t);
+  const dir = ".review-evidence/round-2/R2-F001-FUNC";
+  const tree = policy.gitTree(p.root, "HEAD");
+  const finding = { severity: "P2", implementation_status: "fixed", commit: p.git("rev-parse", "HEAD") };
+  fixtures.writeGreenEvidence(p.root, dir, tree);
+  fixtures.writeVerificationEvidence(p.root, dir, finding);
+  const file = dir + "/verification-result.md";
+  const report = path.join(p.root, file);
+  const heading = "Reviewctl Verification Evidence";
+  const evidence = policy.parseJsonSection(fs.readFileSync(report, "utf8"), heading, heading).value;
+  const check = () => policy.validateVerificationEvidence(p.root, finding, {}, report, tree);
+  assert.deepEqual(check(), []);
+  const independentLog = evidence.regression.log;
+  fixtures.appendReport(p.root, file, heading, { ...evidence, regression: { ...evidence.regression, changed_paths: 42 } });
+  assert.match(check().join(), /changed_paths/);
+  for (const log of [".review-evidence/baseline-full.log", dir + "/output-full-suite.log"]) {
+    evidence.regression.log = log;
+    fixtures.appendReport(p.root, file, heading, evidence);
+    assert.match(check().join(), /独立.*日志/);
+  }
+  const baseline = ".review-evidence/baseline.md";
+  const command = "node --test ||  true";
+  p.write(baseline, fs.readFileSync(path.join(p.root, baseline), "utf8")
+    .replace("Impacted test command: node --test", "Impacted test command: " + command));
+  evidence.regression.log = independentLog;
+  evidence.regression.command = command;
+  p.write(independentLog, `COMMAND=${command}\nEXIT_CODE=0\n`);
+  fixtures.appendReport(p.root, file, heading, evidence);
+  assert.match(check().join(), /不得吞掉失败/);
+});
+
+test("evidence consistency: not_applicable quality checks cannot report a process exit", (t) => {
+  const p = project(t);
+  const baseline = policy.parseBaselinePolicy(p.root).policy;
+  const run = { status: "not_applicable", command: baseline.qualityCommand, reason: "no linter" };
+  const check = (fields) => policy.validateQualityRun(p.root, { ...run, ...fields }, baseline, "quality");
+  assert.deepEqual(check({}), []);
+  assert.deepEqual(check({ exit_status: null }), []);
+  for (const exit_status of [1, 0]) assert.match(check({ exit_status }).join(), /exit_status/);
+});
+
+test("evidence consistency: fast evidence uses the exact baseline command in its log", (t) => {
+  const p = project(t);
+  const baseline = policy.parseBaselinePolicy(p.root).policy;
+  const tree = policy.gitTree(p.root, "HEAD");
+  const run = fixtures.fullSuite(p.root, ".review-evidence", tree);
+  const full = (fields) => policy.validateFullRun(p.root, { ...run, ...fields }, baseline, "full", tree);
+  assert.deepEqual(full({}), []);
+  assert.match(full({ command: run.command + " " }).join(), /command/);
+  assert.match(full({ exit_status: 1 }).join(), /exit_status/);
+  assert.match(full({ test_counts: { total: 2, passed: 2, failed: 0, skipped: 0 } }).join(), /expected_test_count_delta/);
+  run.fast_profile = baseline.fastProfile;
+  run.command = baseline.fastCommand;
+  const check = () => policy.validateFastRun(p.root, run, baseline, "fast", tree);
+  p.write(run.log, `COMMAND=${run.command}\nEXIT_CODE=0\n`);
+  assert.deepEqual(check(), []);
+  run.command += " ";
+  p.write(run.log, `COMMAND=${run.command}\nEXIT_CODE=0\n`);
+  assert.match(check().join(), /command|log/);
 });

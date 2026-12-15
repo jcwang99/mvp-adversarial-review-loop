@@ -456,6 +456,21 @@ function originalScope(original, finding) {
   return "unknown";
 }
 
+function needsEvidenceError(finding) {
+  const { severity, needs_evidence_clarity: clarity, reproduction_status: status } = finding;
+  if (clarity === "origin_unknown") {
+    if (finding.change_origin !== "undetermined" || finding.reproduced !== true || status !== "reproduced") {
+      return "origin_unknown 仅用于已经复现但来源未明的问题";
+    }
+  } else if (finding.reproduced !== false || !["blocked", "not_run"].includes(status)) {
+    return "needs-evidence 需要 blocked 或 not_run，已复现但来源未明时用 undetermined";
+  } else if (["P2", "P3"].includes(severity) && !NEEDS_CLARITY.includes(clarity)) {
+    return "P2/P3 needs-evidence 必须提供 --needs-evidence-clarity";
+  } else if (["P0", "P1"].includes(severity) && clarity === "unclear_claim") {
+    return "P0/P1 needs-evidence 不能使用 unclear_claim";
+  }
+}
+
 function validateFindings(data) {
   const errors = [];
   if (data.schema_version !== SCHEMA_VERSION) errors.push("findings.json schema_version 必须为 1");
@@ -556,16 +571,8 @@ function validateFindings(data) {
       }
     }
     if (finding.decision === "needs-evidence") {
-      if (finding.reproduced !== false) errors.push(`${label}: needs-evidence 不能标记为已复现`);
-      if (!["blocked", "not_run"].includes(finding.reproduction_status)) {
-        errors.push(`${label}: needs-evidence 的 reproduction_status 必须是 blocked 或 not_run`);
-      }
-      if (["P2", "P3"].includes(finding.severity) && !NEEDS_CLARITY.includes(finding.needs_evidence_clarity)) {
-        errors.push(`${label}: P2/P3 needs-evidence 必须标记 needs_evidence_clarity`);
-      }
-      if (["P0", "P1"].includes(finding.severity) && finding.needs_evidence_clarity === "unclear_claim") {
-        errors.push(`${label}: P0/P1 needs-evidence 不能是 unclear_claim`);
-      }
+      const error = needsEvidenceError(finding);
+      if (error) errors.push(`${label}: ${error}`);
     }
     if (finding.challenge_required === true && !["supports", "disputes", "inconclusive", "skipped"].includes(finding.challenge_result)) {
       errors.push(`${label}: 必须挑战项缺少 challenge_result`);
@@ -672,9 +679,9 @@ function convergenceReasons(state, config, data, target, options = {}) {
     if (
       finding.decision === "needs-evidence" &&
       finding.severity === "P2" &&
-      finding.needs_evidence_clarity === "unclear_claim"
+      finding.needs_evidence_clarity !== "clear_claim_lacking_env"
     ) {
-      reasons.push(`${finding.id} 的 P2 needs-evidence 仍为 unclear_claim`);
+      reasons.push(`${finding.id} 的 P2 needs-evidence 仍为 ${finding.needs_evidence_clarity}`);
     }
   }
 
@@ -746,7 +753,7 @@ module.exports = {
   ADJACENT_STATUSES,
   SEVERITIES,
   CHANGE_ORIGINS,
-  NEEDS_CLARITY,
+  needsEvidenceError,
   SOURCES,
   IMPLEMENTATION_STATUSES,
   ROLES,

@@ -41,8 +41,7 @@
 **证据文档**（仍在 .review-evidence/ 中）：
 - counterexample.md：`.review-evidence/round-[N]/inbox/[role-slug]/[临时_id]/counterexample.md`
 - output.log：完整命令输出，不要粘贴到回复或 counterexample.md 中
-- handoff.json：把下方 YAML 的等价 JSON 写入同一 inbox；这是 `reviewctl validate` 读取的结构化交接
-- 直接使用主代理传入的 `new-inbox` 输出路径（如 `.review-evidence/round-2/inbox/operations/OPS-001`）。`handoff.json` 与 `meta.json` 同目录。回传实际交接路径，缺目录时请主代理创建。
+- 每个主代理分配的 inbox 都要在 `meta.json` 旁写入 `handoff.json`。新增候选请主代理用 `new-inbox` 分配路径。零发现也要交付首个 inbox。
 
 **运行 reproduction**。从分配的 worktree 使用通用交接里的 `run-logged` 命令，在 `--command` 内指定单个临时测试，例如 `pnpm vitest run tests/review/candidates/r1_sec_001.test.js`，日志写入本候选的 `output.log`。
 
@@ -54,8 +53,7 @@
 
 不要查看其他角色的 findings，也不要把个人偏好作为缺陷。
 
-每条 finding 的 counterexample.md 按上方字段 schema 填写；完整 reproduction 测试写入 `<root>/candidates/`，经确认无法自动化时的 manual-steps.md 放在 `.review-evidence/` inbox 目录。按以下固定 YAML 结构交接，保留所有字段；无内容使用 [] 或 none，不省略字段。没有发现时 findings 写 []；未覆盖的路径及原因写入 uncovered_paths；无法完成检查的部分写入 blockers。
-不要在回复中粘贴 reproduction 源码或完整命令输出。回复中的命令仅给命令、退出状态和必要的短输出摘要，详细记录放在证据文件。将相同字段和值序列化为有效 JSON 写入 `handoff.json`。
+按下方示例填写 counterexample.md，无法自动化时把 manual-steps.md 放在同一 inbox。以下 YAML 展示 handoff.json 的字段，落盘用有效 JSON。commands、findings、blockers、uncovered_paths 均为数组，空时写 []。回复只给交接路径、结论和缺口。
 
 ~~~yaml
 review_status: "complete | partial | blocked"
@@ -419,7 +417,7 @@ blockers: []
 
 ## 5. 实现代理（Implementation Agent）
 
-发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。若为 bounded 乐观候选，分配当前 attempt 的 worktree 和分支，两条预检命令均加 `--candidate`，返回候选 commit、变更路径及本次两份日志。主代理负责正式提升。
+发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。bounded 候选按阶段手册 §3.0 替换正式提交和交付要求。确认 RED 并在分配的分支提交候选后，再在该 worktree 对候选 HEAD 运行两条 `run-logged --candidate` 预检。测试按 progressive / default / full-everywhere 分别用 fast / impacted / full，质量命令另加 `--quality`。返回完整 SHA、变更路径和本次两份日志。主代理负责提升，集成后再走正式门禁。
 
 正式实现报告写入 finding 目录的 `implementation-result.md`。记录 RED、GREEN、正式测试路径和提交；按 `evidence-structure.md` 的 `Reviewctl GREEN Evidence` 格式保存机器证据。手工复现写明 Manual 步骤。与用户改动无法安全分离时，报告 `prepared` 并提供 `Manual Merge Guidance`（冲突文件、补丁、合并步骤、验证命令和风险）。
 
@@ -431,9 +429,9 @@ blockers: []
 独立验证 [标准 finding ID]。输入为 [原始反例、复现记录、实现报告、修复提交、正式测试路径、当前 HEAD]，以及 [severity、changed files、baseline 测试策略和缓存]。使用主代理给出的技能绝对路径。只读使用 reviewctl，主代理负责登记。
 
 1. 按 changed files 和 baseline 高风险路径独立判断风险，影响不明按 high。核对修复前证据的 commit、tree 和测试文件 SHA-256。P0/P1、高风险或证据无法核对时，在修复前提交的独立 worktree 重放。隔离失败则报告阻塞并保留用户工作区。
-2. 在修复后的 HEAD 重放原始反例，检查断言是否覆盖 claim。手工 finding 独立执行 manual-steps.md，将观察结果写入 `## Manual` 或 `## 人工复测`。already_fixed 还要核对已提交的正式测试及历史修复提交。
+2. 在修复后的 HEAD 重放原始反例，检查断言是否覆盖 claim。手工 finding 独立执行 manual-steps.md，将观察结果写入 `## Manual` 或 `## 人工复测`。already_fixed 核对已提交的正式测试或手工证据，有历史修复 SHA 时核对提交。
 3. 按 SKILL.md §1 的表运行 impacted 或 full。progressive 普通 P2/P3 核对 GREEN fast 后运行 impacted。高风险、P0/P1、full-everywhere 由你独立运行 full。already_fixed 的 baseline ancestor 例外见 tdd-and-commit.md。实现阶段应通过的门禁失败或证据无效时，将问题交回主代理。
-4. 为相邻路径生成至少两个用例（正常和边界），写入 <root>/verifications/，将 r{round}_f{num}_{slug}_adjacent_{case} 套入下发模板，供轮末和终审前批测。无法生成时说明原因。
+4. 正常和边界用例各写一个文件，放入 <root>/verifications/。将 r{round}_f{num}_{slug}_adjacent_{case} 套入下发模板，轮次和三位编号取自原 finding ID。重验用新文件名，保留历史用例。无法生成时说明原因。
 5. 在 finding 目录写 verification-result.md，包含 Final Verdict、修复前后结果、风险判断及 Reviewctl Verification Evidence JSON；精确字段见 evidence-structure.md。impacted 须说明传递反向依赖闭包，独立 full 须填写 full_test_suite 和实际 tested_commit。单次 full 使用独立日志，以便轮末核对同一次运行。
 ~~~
 
@@ -452,7 +450,7 @@ blockers: []
 
 ## 7. 最终审计代理（Final Audit Agent）
 
-最终审计由未参与本流程任何阶段（评审、复现审查、挑战、补强、实现、验证）的新代理完成，分两阶段：盲扫、定向复核。
+每个 attempt 启用未参与过本流程的新会话，盲扫落盘后由同一会话定向复核。中断先查会话、报告和原日志，已完成的 full 直接核对，仍在运行则续等。无法完成或已登记时按阶段手册 §6.2 处理。
 
 ### 第一阶段提示模板（盲扫）
 
@@ -513,20 +511,19 @@ blockers: []
 uncovered_paths: []
 ~~~
 
-完成分配范围且零发现时填写 `review_status: complete`、`findings: []`，缺口按实际记录为 partial 或 blocked。
-主代理记录终审 finding 时使用 `record-finding --source final-audit --audit-attempt K --original-id FA-XXX`；记录审计结果时使用 `record-audit --auditor NAME`。
+在 blind-scan.md 正文写明会话标识、扫描结果和缺口。完成范围且零发现时填写 `review_status: complete`、`findings: []`，缺口按实际记录为 partial 或 blocked。
 ~~~~
 
 ### 第二阶段提示模板（定向复核）
 
-扫描结果已保存后，再提供所有 accepted finding、原始证据路径、修复测试路径和提交，要求逐项复核。
+主代理按下列清单交接。收齐两阶段结果后，按本 attempt 的不同 FA 编号合计 `--new-issues`，包括盲扫候选。按阶段手册 §6.2 先 `record-audit`，有新问题再转裁决。逐项登记时用与标准 ID 后缀一致的领域代码作 `--role`，另附 `--source final-audit --audit-attempt K --original-id FA-XXX`。
 
 ~~~~text
 你是最终审计员（第二阶段）。已完成盲扫，现在定向复核已修复的 findings。
 提供材料：
 - 所有 accepted finding、原始证据路径、修复提交 SHA 和仍未结的范围内 P0/P1 needs-evidence
 - 修复测试路径和验证结果路径
-- 当前 HEAD
+- 当前 HEAD、baseline full 命令与计数、长测约定、构建和质量命令
 
 ## 任务
 1. 逐项检查已修复的 findings，确认修复有效
@@ -540,6 +537,7 @@ uncovered_paths: []
 
 ## 输出约定
 - 完整复核报告写入：.review-evidence/round-[N]/final-audit/attempt-[K]/targeted-review.md
+- new_issues 只列本阶段新增项，续用盲扫之后的 FA 编号，按第一阶段格式在本 attempt 的 inbox 中逐项保存 counterexample.md 和复现材料。
 - 构建和静态检查各用独立日志，将路径写入 targeted-review.md。
 - 返回 YAML 摘要：review_status、findings_reviewed、new_issues、overall_assessment
 

@@ -41,17 +41,7 @@ function gitTracks(project, file) {
   }
 }
 
-function gitCommitIsAncestor(project, commit, descendant = "HEAD") {
-  try {
-    execFileSync("git", ["merge-base", "--is-ancestor", commit, descendant], {
-      cwd: project,
-      stdio: "ignore",
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
+const { gitCommitIsAncestor, commitChecks } = testPolicy;
 
 // Read decision fields in the report body. Quoted output and fenced examples
 // can contain verdicts from other runs and must not decide this one.
@@ -322,7 +312,7 @@ function hasFormalReproduction(project, round, number, layout = testPolicy.readL
     entry.isFile() && isReproductionTestFile(entry.name, layout, round, number));
 }
 
-function validateReplayEvidence(project, evidenceDir, label, errors) {
+function validateReplayEvidence(project, evidenceDir, label, errors, git = commitChecks(project)) {
   const filename = path.join(evidenceDir, "replay-review.md");
   if (!exists(filename)) {
     errors.push(label + ": 缺少 replay-review.md（独立复现审查）");
@@ -332,9 +322,9 @@ function validateReplayEvidence(project, evidenceDir, label, errors) {
   errors.push(...parsed.errors.map((error) => label + ": " + error));
   const evidence = parsed.value;
   if (!evidence) return;
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(evidence.tested_commit) || !gitCommitIsAncestor(project, evidence.tested_commit)) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(evidence.tested_commit) || !git.inHistory(evidence.tested_commit)) {
     errors.push(label + ": replay tested_commit 无效或不在 HEAD 历史中");
-  } else if (testPolicy.gitTree(project, evidence.tested_commit) !== evidence.tested_tree_hash) {
+  } else if (git.tree(evidence.tested_commit) !== evidence.tested_tree_hash) {
     errors.push(label + ": replay tested_tree_hash 与 tested_commit 不一致");
   }
   const testPath = path.resolve(project, String(evidence.test_path || ""));
@@ -358,7 +348,7 @@ function validateReplayEvidence(project, evidenceDir, label, errors) {
   }
 }
 
-function validateFindingFiles(project, finding, errors, state, layout = testPolicy.readLayout(project)) {
+function validateFindingFiles(project, finding, errors, state, layout = testPolicy.readLayout(project), git = commitChecks(project)) {
   const label = finding.id;
   const evidenceDir = path.resolve(project, finding.evidence_dir || "");
   if (!inside(path.join(project, EVIDENCE), evidenceDir)) {
@@ -394,10 +384,11 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
       errors.push(`${label}: adjudication.md 的 Status 与 findings.json 的 decision 不一致`);
     }
   }
-  if (finding.decision !== "needs-evidence" && !hasReproduction(evidenceDir)) {
+  const requiresReplay = finding.decision !== "needs-evidence" || finding.reproduced;
+  if (requiresReplay && !hasReproduction(evidenceDir)) {
     errors.push(`${label}: 缺少 reproduce.* 或 manual-steps.md`);
   }
-  if (finding.decision !== "needs-evidence") validateReplayEvidence(project, evidenceDir, label, errors);
+  if (requiresReplay) validateReplayEvidence(project, evidenceDir, label, errors, git);
   if (
     finding.decision === "accepted" &&
     !cleanedFinalFinding &&
@@ -523,7 +514,7 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
         exists = false;
         errors.push(`${label}: commit 不存在：${finding.commit}`);
       }
-      if (exists && !gitCommitIsAncestor(project, finding.commit)) {
+      if (exists && !git.inHistory(finding.commit)) {
         errors.push(`${label}: commit 不在当前 HEAD 历史中：${finding.commit}`);
       }
     }
@@ -713,7 +704,8 @@ function validateRoundCandidates(project, round, data, errors, currentRound = nu
   }
 }
 
-function auditEvidence(project, attempt, errors, requiredCommit, baseline = testPolicy.parseBaselinePolicy(project)) {
+function auditEvidence(project, attempt, errors, requiredCommit, state, baseline = testPolicy.parseBaselinePolicy(project)) {
+  const git = baseline.git ?? commitChecks(project);
   const label = "audit attempt " + attempt.attempt;
   const dir = path.join(EVIDENCE, "round-" + attempt.round, "final-audit", "attempt-" + attempt.attempt);
   const file = (name) => {
@@ -748,13 +740,20 @@ function auditEvidence(project, attempt, errors, requiredCommit, baseline = test
   const log = file("output-full-suite.log");
   if (!log) return null;
   if (typeof run.log !== "string" || path.resolve(project, run.log) !== log) errors.push(label + ": full 日志必须来自本次 attempt");
-  if (!testPolicy.hasRunMarkers(log, baseline.policy.fullCommand, run.exit_status)) errors.push(label + ": 日志缺少唯一的精确 COMMAND 和 EXIT_CODE");
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(run.tested_commit) || !gitCommitIsAncestor(project, run.tested_commit) ||
+  const previous = state.final_audit.attempts.filter(item => item.attempt < attempt.attempt && item.full_evidence)
+    .map(item => path.join(EVIDENCE, `round-${item.round}`, "final-audit", `attempt-${item.attempt}`, "output-full-suite.log"));
+  const earlierRuns = state.rounds.flatMap(round => [round.regression_gate, ...round.regression_gate_attempts]);
+  if ([baseline.policy.baselineLog, ...previous, ...earlierRuns.map(gate => gate?.run?.log)]
+      .some(prior => testPolicy.sameRunLog(project, log, prior))) {
+    errors.push(label + ": 终审 full 必须使用本次独立运行的日志");
+  }
+  if (run.status !== "pass" && !testPolicy.hasRunMarkers(log, baseline.policy.fullCommand, run.exit_status)) errors.push(label + ": 日志缺少唯一的精确 COMMAND 和 EXIT_CODE");
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(run.tested_commit) || !git.inHistory(run.tested_commit) ||
       (requiredCommit && run.tested_commit !== requiredCommit)) {
     errors.push(label + ": tested_commit 无效或与被审计 HEAD 不符");
     return null;
   }
-  const tree = testPolicy.gitTree(project, run.tested_commit);
+  const tree = git.tree(run.tested_commit);
   if (run.status === "pass") {
     errors.push(...testPolicy.validateFullRun(project, run, baseline.policy, label, tree));
   } else if (run.status !== "fail" || attempt.new_issues < 1 || !Number.isSafeInteger(run.exit_status) || run.exit_status === 0 ||
@@ -780,7 +779,7 @@ function validateAudits(project, state, errors, data, baseline) {
     auditors.add(attempt.auditor);
     if (attempt.status === "complete") {
       const forReport = state.current_phase === "report" && attempt.attempt === state.final_audit_attempt;
-      const evidence = auditEvidence(project, attempt, errors, null, baseline);
+      const evidence = auditEvidence(project, attempt, errors, null, state, baseline);
       if (evidence && data) {
         const findings = data.findings.filter((finding) => finding.source === "final-audit" && finding.audit_attempt === attempt.attempt);
         const recordedIds = new Set(findings.flatMap((finding) => finding.original_ids));
@@ -803,7 +802,7 @@ function validateAudits(project, state, errors, data, baseline) {
   }
 }
 
-function validateProject(project, config, state, data) {
+function validateProject(project, config, state, data, parsedBaseline = testPolicy.parseBaselinePolicy(project)) {
   const errors = [];
   const warnings = [];
   errors.push(...validateConfig(config));
@@ -816,9 +815,10 @@ function validateProject(project, config, state, data) {
   validateFindingDirectories(project, data, errors);
   validateRounds(state, errors);
   const baselinePath = path.join(project, EVIDENCE, "baseline.md");
-  const { policy: baselinePolicy, errors: policyErrors } = testPolicy.parseBaselinePolicy(project);
+  const { policy: baselinePolicy, errors: policyErrors } = parsedBaseline;
   // Read the baseline logs once per validation. Recheck on the next command.
-  const baseline = { policy: baselinePolicy, errors: [] };
+  const git = commitChecks(project);
+  const baseline = { policy: baselinePolicy, errors: [], git };
   const hasBaseline = exists(baselinePath);
   const layout = baselinePolicy?.layout;
   try {
@@ -844,17 +844,17 @@ function validateProject(project, config, state, data) {
         if (!atDecision && round.regression_gate?.status !== "pass") errors.push(`round ${round.round}: 历史轮次缺少通过的 full regression gate`);
       }
       if (round.round !== state.current_round || !["verification", "round_decision"].includes(state.current_phase)) {
-        testPolicy.validateAdjacentBatch(project, round, state, data, errors, baselinePolicy);
+        testPolicy.validateAdjacentBatch(project, round, state, data, errors, baselinePolicy, git);
       }
     }
   }
   if (["final_audit", "report"].includes(state.current_phase) && state.final_audit_attempt > 0) {
-    testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy);
+    testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy, git);
   }
   validateAudits(project, state, errors, data, baseline);
 
   for (const finding of data.findings) {
-    validateFindingFiles(project, finding, errors, state, layout);
+    validateFindingFiles(project, finding, errors, state, layout, git);
     if (finding.verification === "pass" && finding.adjacent_tests?.some((file) => !state.adjacent_registry.some((entry) =>
       entry.test_path === file && entry.finding_id === finding.id && entry.round === finding.adjacent_round))) {
       errors.push(`${finding.id}: 已验证的相邻测试缺少对应登记`);

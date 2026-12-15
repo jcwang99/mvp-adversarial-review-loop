@@ -574,6 +574,52 @@ test("OPS-001 permits adjudicated rejected candidate deletion but rejects lost p
   assert.match(String(failure.stderr), /reproduction_file|reproduce/);
 });
 
+test("FUNC-002 reselecting a failed repair via adjudication requires a new implementation", () => {
+  const project = makeProject();
+  init(project);
+  const id = "R1-F001-FUNC";
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_retry" });
+  const implement = ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"];
+  write(project, `${evidence}/implementation-result.md`, "# Manual implementation\nRED GREEN\n");
+  run(project, ["advance", "--to", "repair"]);
+  run(project, implement);
+  run(project, ["advance", "--to", "verification"]);
+  write(project, `${evidence}/verification-result.md`, "# Manual verification\n**Final Verdict**: fail\n");
+  run(project, ["record-verification", "--id", id, "--status", "fail"]);
+  run(project, ["advance", "--to", "adjudication"]);
+  assert.equal(JSON.parse(run(project, ["status", "--json"])).state.active_finding, null);
+  run(project, ["advance", "--to", "repair", "--finding", id]);
+  run(project, ["advance", "--to", "verification"], { expectFail: true });
+  const { state, findings: [finding] } = JSON.parse(run(project, ["status", "--json"]));
+  assert.equal(state.active_finding, id);
+  assert.equal(finding.verification_attempts, 1);
+  assert.equal(finding.verification, "pending");
+  assert.equal(finding.implementation_status, "none");
+  run(project, implement);
+  run(project, ["advance", "--to", "verification"]);
+  write(project, `${evidence}/verification-result.md`, "# Manual verification\n**Final Verdict**: inconclusive\n");
+  run(project, ["record-verification", "--id", id, "--status", "inconclusive"]);
+  run(project, ["advance", "--to", "verification"], { expectFail: true });
+  run(project, ["advance", "--to", "repair"], { expectFail: true });
+  assert.ok(JSON.parse(run(project, ["status", "--json"])).state.next_action.includes(`mark-unresolved --id ${id}`));
+});
+
+test("FUNC-002 a terminal manual merge cannot silently reopen verification", () => {
+  const project = makeProject();
+  init(project);
+  const id = "R1-F001-FUNC";
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_merge" });
+  run(project, ["advance", "--to", "repair"]);
+  write(project, `${evidence}/implementation-result.md`, "# Manual implementation\nRED GREEN\n## Manual Merge Guidance\nconflict\n");
+  run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
+  run(project, ["record-verification", "--id", id, "--status", "blocked_by_user_changes"]);
+  run(project, ["advance", "--to", "verification"], { expectFail: true });
+  const { state, findings: [finding] } = JSON.parse(run(project, ["status", "--json"]));
+  assert.equal(finding.verification, "blocked_by_user_changes");
+  assert.equal(state.next_action, "advance --to round_decision");
+  run(project, ["advance", "--to", "round_decision"]);
+});
+
 test("FUNC-002 preserves the repair limit through re-adjudication", () => {
   const project = makeProject();
   init(project);
@@ -656,6 +702,9 @@ test("FUNC-002 skips exhausted findings when selecting the next repair", () => {
   run(project, ["record-implementation", "--id", second, "--status", "blocked", "--reason", "dependency missing"]);
   run(project, ["next-finding"], { expectFail: true });
   run(project, ["mark-unresolved", "--id", id, "--reason", "repair budget exhausted"]);
+  const { state } = JSON.parse(run(project, ["status", "--json"]));
+  assert.equal(state.active_finding, second);
+  assert.equal(state.next_action, "advance --to round_decision");
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
 });
@@ -861,6 +910,28 @@ test("accepted finding requires evidence before it is recorded", () => {
   run(project, noOriginArgs, { expectFail: true });
   run(project, findingArgs);
   run(project, ["advance", "--to", "repair"]);
+});
+
+test("a reproduced problem with unknown origin needs real replay evidence and blocks P2 convergence", () => {
+  const project = makeProject();
+  init(project);
+  startAdjudication(project, 1);
+  const dir = ".review-evidence/round-1/R1-F001-FUNC";
+  const args = ["record-finding", "--id", "R1-F001-FUNC", "--role", "FUNC", "--original-id", "FUNC-001",
+    "--severity", "P2", "--decision", "needs-evidence", "--change-origin", "undetermined",
+    "--reproduced", "true", "--reproduction-status", "reproduced"];
+  write(project, dir + "/counterexample.md", "Observed mismatch\n");
+  write(project, dir + "/adjudication.md", "**Status**: needs-evidence\n");
+  write(project, dir + "/manual-steps.md", "Compare the displayed value with the expected one.\n");
+  assert.match(String(run(project, args, { expectFail: true }).stderr), /replay-review/);
+  write(project, dir + "/replay-review.md", "**Status**: reproduced\n");
+  run(project, args);
+  run(project, ["validate"]);
+  const data = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json")));
+  const state = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json")));
+  assert.match(convergenceReasons(state, { max_rounds: 2 }, data, "converged").join(), /origin_unknown/);
+  write(project, dir + "/manual-steps.md", "Changed after recording.\n");
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /SHA-256/);
 });
 
 test("round closure counts an upgraded deferred P2 without predeclaring counts", () => {
@@ -1462,6 +1533,7 @@ test("a completed verification selects the requested next repair without skippin
   run(project, ["advance", "--to", "verification"]);
   const select = ["advance", "--to", "repair", "--finding", "R1-F003-FUNC"];
   run(project, select, { expectFail: true });
+  run(project, ["advance", "--to", "adjudication"], { expectFail: true });
   write(project, `${evidence}/verification-result.md`, "# Manual review\n**Final Verdict**: pass\n");
   run(project, ["record-verification", "--id", first, "--status", "pass", "--adjacent-reason", "manual fixture"]);
   run(project, select);
@@ -1621,7 +1693,17 @@ for (const issues of [0, 1]) test(`two unchanged progressive rounds reach a repo
   write(project, dir + "/blind-scan.md", "Checked the project contract. No findings.\n");
   const evidence = runFull(dir + "/output-full-suite.log");
   write(project, dir + "/targeted-review.md", "### Overall Status\n**Status**: pass\n\n## Reviewctl Audit Evidence\n~~~json\n" + JSON.stringify(evidence) + "\n~~~\n");
-  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", String(issues), "--auditor", "audit-1"]);
+  const recordAudit = ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", String(issues), "--auditor", "audit-1"];
+  if (!issues) {
+    const full = path.join(project, evidence.full_suite.log);
+    const original = fs.readFileSync(full);
+    fs.unlinkSync(full);
+    fs.linkSync(path.join(project, ".review-evidence/baseline-full.log"), full);
+    assert.match(String(run(project, recordAudit, { expectFail: true }).stderr), /独立运行的日志/);
+    fs.unlinkSync(full);
+    fs.writeFileSync(full, original);
+  }
+  run(project, recordAudit);
   if (issues) {
     run(project, ["advance", "--to", "adjudication"]);
     const finding = ".review-evidence/round-2/R2-F001-FUNC";

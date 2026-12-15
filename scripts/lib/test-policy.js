@@ -1,8 +1,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { execFileSync } = require("node:child_process");
 
-const { EVIDENCE } = require("./state");
+const { EVIDENCE, gitHead } = require("./state");
 const { DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, projectClean, validateAdjacentPaths, checkAdjacentFiles } = require("./test-layout");
 const { gitFileMatchesHead } = require("./staged-baseline");
 
@@ -230,6 +231,24 @@ function isAdjacentReportName(file) {
   return /^adjacent-batch(?:-attempt-\d+)?\.md$/i.test(path.basename(file));
 }
 
+function validateBatchResult(batch, paths, state, errors) {
+  const { status, exit_status: exit, test_count: total, failed_count: failed, failures } = batch;
+  if (![total, failed, exit].every(n => Number.isSafeInteger(n) && n >= 0) || failed > total) {
+    errors.push("相邻批测计数或退出码非法");
+  }
+  if (!Array.isArray(failures)) return errors.push("批测 failures 必须是数组");
+  if (status === "pass") {
+    if (exit !== 0 || failed !== 0 || total < paths.length || failures.length) errors.push("pass 必须退出码为 0、零失败且覆盖全部测试文件");
+  } else if (status === "fail") {
+    if (exit === 0 || failed < 1 || !failures.length || failures.some(id =>
+      !state.adjacent_registry.some(entry => entry.finding_id === id && paths.includes(entry.test_path)))) {
+      errors.push("fail 必须有非零退出码、失败计数和失败测试原所属 --failed-finding");
+    }
+  } else if (status === "inconclusive") {
+    if (typeof batch.reason !== "string" || !batch.reason.trim()) errors.push("inconclusive 必须提供 --reason");
+  } else errors.push("批测 status 必须是 pass、fail 或 inconclusive");
+}
+
 function validateAdjacentLog(project, batch, state) {
   const errors = [];
   const logPath = resolveEvidencePath(project, batch.log, errors, "adjacent batch log");
@@ -246,7 +265,7 @@ function validateAdjacentLog(project, batch, state) {
   if (state && batch.attempt) {
     const earlier = state.rounds.map((round) => round.adjacent_batch)
       .concat(state.final_audit.preflight_batches.filter((prior) => prior.attempt < batch.attempt));
-    if (earlier.some((prior) => sameEvidenceFile(project, prior?.log, logPath))) errors.push("终审前聚合必须使用本次独立运行的日志，不能引用轮末或此前终审 attempt 的日志");
+    if (earlier.some((prior) => sameRunLog(project, prior?.log, logPath))) errors.push("终审前聚合必须使用本次独立运行的日志，不能引用轮末或此前终审 attempt 的日志");
   }
   return errors;
 }
@@ -281,7 +300,7 @@ function validateAdjacentPromotions(project, state, data, errors) {
     const source = path.resolve(project, promotion.test_path);
     if (fs.existsSync(source) && sha256File(source) !== promotion.test_sha256) errors.push(`相邻测试升级源文件哈希不匹配：${promotion.test_path}`);
     try {
-      require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", promotion.commit, "HEAD"], { cwd: project, stdio: "ignore" });
+      execFileSync("git", ["merge-base", "--is-ancestor", promotion.commit, "HEAD"], { cwd: project, stdio: "ignore" });
       if (sha256GitFile(project, promotion.commit, promotion.formal_test) !== promotion.formal_sha256) errors.push(`相邻测试升级正式文件哈希不匹配：${promotion.test_path}`);
     } catch (error) {
       errors.push(`相邻测试升级提交无效：${error.message}`);
@@ -325,6 +344,28 @@ function sameEvidenceFile(project, first, second) {
   } catch {
     return false; // Missing evidence is reported by resolveEvidencePath.
   }
+}
+
+// Copies of a run-logged file retain its random ID. Read only the footer,
+// even for large suites and commands with thousands of selectors.
+function runId(project, file) {
+  const filename = resolveEvidencePath(project, file, [], "log");
+  if (!filename) return null;
+  const fd = fs.openSync(filename, "r");
+  try {
+    const tail = Buffer.alloc(64);
+    const size = fs.readSync(fd, tail, 0, tail.length, Math.max(0, fs.fstatSync(fd).size - tail.length));
+    return /(?:^|\n)REVIEWCTL_END=([a-f0-9]{32})\r?\n$/.exec(tail.toString("utf8", 0, size))?.[1];
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sameRunLog(project, first, second) {
+  if (typeof first !== "string" || typeof second !== "string") return false;
+  if (sameEvidenceFile(project, first, second)) return true;
+  const id = runId(project, first);
+  return !!id && id === runId(project, second);
 }
 
 function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND") {
@@ -384,7 +425,6 @@ function sha256File(filename) {
 }
 
 function sha256GitFile(project, commit, filename) {
-  const { execFileSync } = require("node:child_process");
   return crypto.createHash("sha256").update(execFileSync("git", ["show", `${commit}:${filename.replace(/\\/g, "/")}`], { cwd: project })).digest("hex");
 }
 
@@ -407,7 +447,7 @@ function validateFullRun(project, run, policy, label, expectedTreeHash = null) {
   const errors = [];
   if (!run || typeof run !== "object" || Array.isArray(run)) return [`${label} 缺少结构化 full 测试证据`];
   if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
-  if (typeof run.command !== "string" || run.command.trim() !== policy.fullCommand.trim()) {
+  if (typeof run.command !== "string" || run.command !== policy.fullCommand) {
     errors.push(`${label} command 必须与 baseline Full test command 完全一致，预期 ${JSON.stringify(policy.fullCommand)}，实际 ${JSON.stringify(run.command)}`);
   }
   if (/\|\|\s*true|--passWithNoTests/i.test(String(run.command || ""))) {
@@ -469,12 +509,13 @@ function validateQualityRun(project, run, policy, label, expectedTreeHash = null
   if (!run || typeof run !== "object" || Array.isArray(run)) return [`${label} 缺少结构化代码质量证据`];
   if (policy.qualityResult === "not_applicable") {
     if (run.status !== "not_applicable") errors.push(`${label} status 必须为 not_applicable`);
+    if (run.exit_status != null) errors.push(`${label} not_applicable 不应记录进程 exit_status`);
     if (run.command !== policy.qualityCommand) errors.push(`${label} command 必须与 baseline Code quality command 完全一致，预期 ${JSON.stringify(policy.qualityCommand)}，实际 ${JSON.stringify(run.command)}`);
     if (!(typeof run.reason === "string" && run.reason.trim())) errors.push(`${label} not_applicable 必须说明原因`);
     return errors;
   }
   if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
-  if (typeof run.command !== "string" || run.command.trim() !== policy.qualityCommand.trim()) {
+  if (typeof run.command !== "string" || run.command !== policy.qualityCommand) {
     errors.push(`${label} command 必须与 baseline Code quality command 完全一致，预期 ${JSON.stringify(policy.qualityCommand)}，实际 ${JSON.stringify(run.command)}`);
   }
   if (run.exit_status !== 0) errors.push(`${label} exit_status 必须为数值 0`);
@@ -490,7 +531,7 @@ function validateFastRun(project, run, policy, label, expectedTreeHash = null) {
   const errors = [];
   if (!run || typeof run !== "object" || Array.isArray(run)) return [`${label} 缺少结构化快速测试证据`];
   if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
-  if (typeof run.command !== "string" || run.command.trim() !== policy.fastCommand.trim()) errors.push(`${label} command 必须与 baseline Fast test command 完全一致，预期 ${JSON.stringify(policy.fastCommand)}，实际 ${JSON.stringify(run.command)}`);
+  if (typeof run.command !== "string" || run.command !== policy.fastCommand) errors.push(`${label} command 必须与 baseline Fast test command 完全一致，预期 ${JSON.stringify(policy.fastCommand)}，实际 ${JSON.stringify(run.command)}`);
   if (run.fast_profile !== policy.fastProfile) errors.push(`${label} fast_profile 必须与 baseline Fast test profile 一致`);
   if (policy.fastProfile !== "none") {
     if (!(typeof run.scaling_notes === "string" && run.scaling_notes.trim())) errors.push(`${label} 使用缩放 profile 时必须记录 scaling_notes`);
@@ -505,17 +546,43 @@ function validateFastRun(project, run, policy, label, expectedTreeHash = null) {
     errors.push(`${label} test_counts 必须有效、至少运行一个测试且零失败`);
   }
   const logPath = resolveEvidencePath(project, run.log, errors, `${label} log`);
-  if (logPath && !hasRunMarkers(logPath, run.command, 0)) errors.push(`${label} log 必须记录精确命令和 EXIT_CODE=0`);
+  if (logPath && !hasRunMarkers(logPath, policy.fastCommand, 0)) errors.push(`${label} log 必须记录精确命令和 EXIT_CODE=0`);
   return errors;
 }
 
 function gitTree(project, ref) {
-  const { execFileSync } = require("node:child_process");
   return execFileSync("git", ["rev-parse", `${ref}^{tree}`], { cwd: project, encoding: "utf8" }).trim();
 }
 
+function gitCommitIsAncestor(project, commit, descendant = "HEAD") {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", commit, descendant], {
+      cwd: project,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// One read-only validation shares Git answers across phases. Never persist them
+// or share them with the next validation, even in the same Node process.
+function commitChecks(project) {
+  const once = read => {
+    const results = new Map();
+    return ref => {
+      if (!results.has(ref)) results.set(ref, read(ref));
+      return results.get(ref);
+    };
+  };
+  return {
+    tree: once(ref => gitTree(project, ref)),
+    inHistory: once(ref => gitCommitIsAncestor(project, ref)),
+  };
+}
+
 function indexTree(project) {
-  const { execFileSync } = require("node:child_process");
   return execFileSync("git", ["write-tree"], { cwd: project, encoding: "utf8" }).trim();
 }
 
@@ -527,18 +594,15 @@ function safeIndexTree(project) {
   }
 }
 
-function validateTestedCommit(project, testedCommit, expectedTree, label, errors) {
-  if (typeof testedCommit !== "string" || !testedCommit.trim()) {
-    errors.push(label + " 必须记录 tested_commit");
+function validateTestedCommit(git, testedCommit, expectedTree, label, errors) {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(testedCommit)) {
+    errors.push(label + " 必须记录完整的 tested_commit SHA");
     return;
   }
-  try {
-    if (expectedTree && gitTree(project, testedCommit).toLowerCase() !== String(expectedTree).toLowerCase()) {
-      errors.push(label + " tree hash 与 tested_commit 不一致");
-    }
-    require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", testedCommit, "HEAD"], { cwd: project, stdio: "ignore" });
-  } catch (error) {
-    errors.push(label + " tested_commit 无效或不在 HEAD 历史中：" + error.message);
+  if (!git.inHistory(testedCommit)) {
+    errors.push(label + " tested_commit 无效或不在 HEAD 历史中");
+  } else if (git.tree(testedCommit).toLowerCase() !== String(expectedTree).toLowerCase()) {
+    errors.push(label + " tree hash 与 tested_commit 不一致");
   }
 }
 
@@ -560,7 +624,7 @@ function validateBatchFiles(project, state, policy, paths, batch, label, errors)
   }
 }
 
-function validateAdjacentBatch(project, round, state, data, errors, policy = parseBaselinePolicy(project).policy) {
+function validateAdjacentBatch(project, round, state, data, errors, policy = parseBaselinePolicy(project).policy, git = commitChecks(project)) {
   const batch = round?.adjacent_batch;
   const expectedPaths = roundAdjacentPaths(state, round.round);
   if (!expectedPaths.length) return;
@@ -586,49 +650,17 @@ function validateAdjacentBatch(project, round, state, data, errors, policy = par
     errors.push(`round ${round.round}: adjacent_batch.test_paths 必须精确覆盖本轮所有相邻测试`);
   }
   validateBatchFiles(project, state, policy, expectedPaths, batch, "round " + round.round, errors);
-  if (!isTreeHash(batch.tree_hash)) {
-    errors.push(`round ${round.round}: adjacent batch tree hash 无效`);
-  } else {
-    try {
-      if (!batch.tested_commit || gitTree(project, batch.tested_commit).toLowerCase() !== batch.tree_hash.toLowerCase()) {
-        errors.push(`round ${round.round}: adjacent batch tree hash 与 tested_commit 不一致`);
-      }
-      require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", batch.tested_commit, "HEAD"], { cwd: project, stdio: "ignore" });
-    } catch (error) {
-      errors.push(`round ${round.round}: adjacent batch tested_commit 无效或不在 HEAD 历史中：${error.message}`);
-    }
+  validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `round ${round.round}: adjacent batch`, errors);
+  const resultErrors = [];
+  validateBatchResult(batch, expectedPaths, state, resultErrors);
+  errors.push(...resultErrors.map(error => `round ${round.round}: ${error}`));
+  if (batch.status === "pass" && round.round === state.current_round && state.current_phase === "round_decision") {
+    const head = gitHead(project);
+    if (batch.tested_commit !== head) errors.push(`round ${round.round}: 相邻批测已过期，必须在当前 HEAD 重跑`);
   }
-  if (batch.status === "pass") {
-    if (batch.exit_status !== 0 || !isTreeHash(batch.tree_hash)) {
-      errors.push(`round ${round.round}: adjacent batch 退出码或 tree hash 无效`);
-    }
-    if (!Number.isSafeInteger(batch.test_count) || batch.test_count < expectedPaths.length || batch.failed_count !== 0) {
-      errors.push(`round ${round.round}: adjacent batch 通过时计数必须覆盖全部登记文件且 failed_count=0`);
-    }
-    if (round.round === state.current_round && state.current_phase === "round_decision") {
-      const head = require("node:child_process").execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
-      if (batch.tested_commit !== head) errors.push(`round ${round.round}: 相邻批测已过期，必须在当前 HEAD 重跑`);
-    }
-  }
-  if (batch.status === "fail" && !(batch.failures?.length)) {
-    errors.push(`round ${round.round}: 批测 fail 必须列出失败用例并登记为正式 finding`);
-  }
-  if (batch.status === "fail" && (batch.exit_status === 0 || !Array.isArray(batch.failures) || !batch.failures.length)) {
-    errors.push(`round ${round.round}: fail 状态必须有非零退出码和失败用例`);
-  }
-  if (batch.status === "fail" && (!Number.isSafeInteger(batch.test_count) || batch.test_count < 1 || !Number.isSafeInteger(batch.failed_count) || batch.failed_count < 1)) {
-    errors.push(`round ${round.round}: fail 状态必须记录有效的 test_count 和 failed_count`);
-  }
-  if (batch.status !== "inconclusive") {
-    const logPath = resolveEvidencePath(project, batch.log, errors, `round ${round.round} adjacent batch log`);
-    if (logPath) {
-      if (sha256File(logPath) !== batch.log_sha256) errors.push(`round ${round.round}: adjacent batch 原始日志哈希不匹配`);
-      if (!hasRunMarkers(logPath, batch.command, batch.exit_status)) errors.push(`round ${round.round}: adjacent batch log 的 COMMAND 或 EXIT_CODE 与记录不一致`);
-    }
-  }
-  if (batch.status === "inconclusive" && !(typeof batch.reason === "string" && batch.reason.trim())) {
-    errors.push(`round ${round.round}: inconclusive 批测必须说明阻塞原因`);
-  }
+  const logPath = resolveEvidencePath(project, batch.log, errors, `round ${round.round} adjacent batch log`);
+  if (logPath && sha256File(logPath) !== batch.log_sha256) errors.push(`round ${round.round}: adjacent batch 原始日志哈希不匹配`);
+  if (logPath) errors.push(...validateAdjacentLog(project, batch, state));
 }
 
 function validateRoundRegression(project, round, errors, { requireCurrentHead = true, baseline = parseBaselinePolicy(project) } = {}) {
@@ -663,21 +695,14 @@ function validateRoundRegression(project, round, errors, { requireCurrentHead = 
   }
   if ((gate.status !== "inconclusive" || gate.run.tested_commit) && gate.run.tested_commit !== gate.tested_commit) errors.push(`round ${round.round}: regression gate tested_commit 不一致`);
   if (gate.status !== "inconclusive" || gate.run.tested_commit) {
-    try {
-      if (gitTree(project, gate.tested_commit).toLowerCase() !== String(gate.tree_hash || "").toLowerCase()) errors.push(`round ${round.round}: regression gate tree hash 与 tested_commit 不一致`);
-      if (requireCurrentHead) {
-        const head = require("node:child_process").execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
-        if (head !== gate.tested_commit) errors.push(`round ${round.round}: regression gate 已过期，必须在当前 HEAD 重跑`);
-      }
-    } catch (error) {
-      errors.push(`round ${round.round}: regression gate tested_commit 无效：${error.message}`);
-    }
+    validateTestedCommit(baseline.git ?? commitChecks(project), gate.tested_commit, gate.tree_hash, `round ${round.round}: regression gate`, errors);
+    if (requireCurrentHead && gitHead(project) !== gate.tested_commit) errors.push(`round ${round.round}: regression gate 已过期，必须在当前 HEAD 重跑`);
   }
   if (gate.status === "pass") {
     errors.push(...validateFullRun(project, gate.run, baseline.policy, `round ${round.round} full regression`, gate.tree_hash));
     const log = resolveEvidencePath(project, gate.run.log, errors, "full regression log");
     if (log && sha256File(log) !== gate.log_sha256) errors.push("full regression log hash 不匹配");
-    if (!gate.reused_from && sameEvidenceFile(project, gate.run.log, baseline.policy.baselineLog)) {
+    if (!gate.reused_from && sameRunLog(project, gate.run.log, baseline.policy.baselineLog)) {
       errors.push("轮末实跑 full 必须有独立的日志，引用基线运行请使用 --reuse");
     }
     if (gate.reused_from) {
@@ -720,7 +745,7 @@ function adjacentTestPaths(state, project) {
   return state.adjacent_registry.filter((entry) => !promoted.has(entry.test_path)).map((entry) => entry.test_path).sort();
 }
 
-function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1, policy = parseBaselinePolicy(project).policy) {
+function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1, policy = parseBaselinePolicy(project).policy, git = commitChecks(project)) {
   const batches = state.final_audit?.preflight_batches;
   const batch = (Array.isArray(batches) ? batches : []).find((item) => item?.attempt === attempt);
   // If audit findings exhausted the remaining budget, the preflight is historical.
@@ -750,29 +775,15 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
     errors.push(`final audit attempt ${attempt}: test_paths 必须覆盖所有已完成轮次的相邻测试`);
   }
   validateBatchFiles(project, state, policy, paths, batch, "final audit attempt " + attempt, errors);
-  try {
-    const head = require("node:child_process").execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
-    const expected = historical ? state.final_audit.attempts.find(item => item.attempt === attempt)?.full_evidence?.tested_commit : head;
-    if (historical && batch.tested_commit !== expected) errors.push("历史聚合批测必须对应当时的审计提交");
-    if (!historical && batch.tested_commit !== head) errors.push(`final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
-    if (!batch.tested_commit || gitTree(project, batch.tested_commit).toLowerCase() !== String(batch.tree_hash || "").toLowerCase()) {
-      errors.push(`final audit attempt ${attempt}: tree_hash 与 tested_commit 不一致`);
-    }
-    require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", batch.tested_commit, "HEAD"], { cwd: project, stdio: "ignore" });
-  } catch (error) {
-    errors.push(`final audit attempt ${attempt}: tested_commit 无效或不在 HEAD 历史中：${error.message}`);
-  }
-  if (!["pass", "fail", "inconclusive"].includes(batch.status)) errors.push(`final audit attempt ${attempt}: status 非法`);
-  if (!Number.isSafeInteger(batch.test_count) || !Number.isSafeInteger(batch.failed_count) || batch.test_count < 0 || batch.failed_count < 0 || batch.failed_count > batch.test_count) errors.push(`final audit attempt ${attempt}: 测试计数非法`);
-  if (batch.status === "pass" && (batch.exit_status !== 0 || batch.failed_count !== 0 || batch.test_count < paths.length)) {
-    errors.push(`final audit attempt ${attempt}: pass 必须退出码为 0、零失败且覆盖全部测试文件`);
-  }
+  const expected = historical ? state.final_audit.attempts.find(item => item.attempt === attempt)?.full_evidence?.tested_commit : gitHead(project);
+  if (batch.tested_commit !== expected) errors.push(historical ? "历史聚合批测必须对应当时的审计提交" : `final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
+  validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `final audit attempt ${attempt}`, errors);
+  const resultErrors = [];
+  validateBatchResult(batch, paths, state, resultErrors);
+  errors.push(...resultErrors.map(error => `final audit attempt ${attempt}: ${error}`));
   const logPath = resolveEvidencePath(project, batch.log, errors, `final audit attempt ${attempt} adjacent batch log`);
   if (logPath && sha256File(logPath) !== batch.log_sha256) errors.push(`final audit attempt ${attempt}: 原始日志哈希不匹配`);
   if (logPath) errors.push(...validateAdjacentLog(project, batch, state));
-  if (batch.status === "inconclusive" && !(typeof batch.reason === "string" && batch.reason.trim())) {
-    errors.push(`final audit attempt ${attempt}: inconclusive 必须说明原因`);
-  }
   if (batch.status !== "pass") errors.push(`final audit attempt ${attempt}: 全历史相邻测试批测尚未通过（${batch.status}）`);
 }
 
@@ -813,25 +824,22 @@ function validateVerificationEvidence(project, finding, config, filename, expect
   errors.push(...parsed.errors);
   const evidence = parsed.value;
   if (!evidence) return errors;
-  if (!expectedHeadTree) {
-    const ref = historical ? (evidence.regression?.scope === "full" ? evidence.full_test_suite?.tested_commit : evidence.regression?.tested_commit) : "HEAD";
-    try {
-      if (!ref) throw new Error("缺少 tested_commit");
-      expectedHeadTree = gitTree(project, ref);
-    } catch (error) {
-      errors.push("无法读取被验证 commit tree：" + error.message);
-    }
-  }
+  const git = baseline.git ?? commitChecks(project);
   if (evidence.schema_version !== 1) errors.push("Reviewctl Verification Evidence schema_version 必须为 1");
   if (evidence.verdict !== "pass") errors.push("Reviewctl Verification Evidence verdict 必须为 pass");
   const regression = evidence.regression;
-  if (historical && finding.commit && !["none", "unavailable"].includes(finding.commit)) {
-    const verifiedCommit = regression?.scope === "full" ? evidence.full_test_suite?.tested_commit : regression?.tested_commit;
+  const verifiedCommit = regression?.scope === "full" ? evidence.full_test_suite?.tested_commit : regression?.tested_commit;
+  if (!historical && verifiedCommit !== gitHead(project)) errors.push("验证 tested_commit 必须是当前 HEAD");
+  if (historical && finding.commit && !["none", "unavailable"].includes(finding.commit) &&
+      (!verifiedCommit || !gitCommitIsAncestor(project, finding.commit, verifiedCommit))) {
+    errors.push("历史验证 tested_commit 必须包含 finding 的修复 commit");
+  }
+  if (!expectedHeadTree) {
     try {
       if (!verifiedCommit) throw new Error("缺少 tested_commit");
-      require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", finding.commit, verifiedCommit], { cwd: project, stdio: "ignore" });
-    } catch {
-      errors.push("历史验证 tested_commit 必须包含 finding 的修复 commit");
+      expectedHeadTree = git.tree(verifiedCommit);
+    } catch (error) {
+      errors.push("无法读取被验证 commit tree：" + error.message);
     }
   }
   if (!regression || !["impacted", "full"].includes(regression.scope)) {
@@ -843,30 +851,28 @@ function validateVerificationEvidence(project, finding, config, filename, expect
   }
   if (regression) {
     if (regression.exit_status !== 0) errors.push("regression.exit_status 必须为数值 0");
-    const regressionCommand = String(regression.command || "").toLowerCase();
-    if (regressionCommand.includes("|| true") || regressionCommand.includes("--passwithnotests")) {
+    if (/\|\|\s*true|--passWithNoTests/i.test(String(regression.command || ""))) {
       errors.push("regression.command 不得吞掉失败或允许零测试通过");
     }
     if (regression.scope === "impacted") {
-      if (regression.command?.trim() !== baseline.policy.impactedCommand.trim()) {
+      if (regression.command !== baseline.policy.impactedCommand) {
         errors.push("impacted regression.command 必须与 baseline Impacted test command 一致");
       }
       if (regression.dependency_closure !== "transitive_reverse") {
         errors.push("impacted 必须声明已覆盖直接依赖方的传递反向依赖闭包");
       }
-      if (!Array.isArray(regression.changed_paths) || regression.changed_paths.length === 0 ||
-          !Array.isArray(regression.impacted_targets) || regression.impacted_targets.length === 0 ||
-          typeof regression.impact_basis !== "string" || !regression.impact_basis.trim()) {
-        errors.push("impacted evidence 必须记录 changed_paths、impacted_targets 和 impact_basis");
+      for (const field of ["changed_paths", "impacted_targets"]) {
+        const values = regression[field];
+        if (!Array.isArray(values) || !values.length || !values.every(value => typeof value === "string" && value.trim())) {
+          errors.push(`impacted ${field} 必须是非空字符串列表`);
+        }
       }
-      if (![...(regression.changed_paths || []), ...(regression.impacted_targets || [])].every((value) => typeof value === "string" && value.trim())) {
-        errors.push("changed_paths 和 impacted_targets 必须是非空字符串列表");
-      }
+      if (typeof regression.impact_basis !== "string" || !regression.impact_basis.trim()) errors.push("impacted 缺少 impact_basis");
       if (!isTreeHash(regression.tree_hash_before) || regression.tree_hash_before !== regression.tree_hash_after ||
           regression.tree_hash_after.toLowerCase() !== String(expectedHeadTree || "").toLowerCase()) {
         errors.push("impacted regression tree hash 必须在测试前后稳定并匹配当前 HEAD");
       }
-      validateTestedCommit(project, regression.tested_commit, expectedHeadTree, "impacted regression", errors);
+      validateTestedCommit(git, regression.tested_commit, expectedHeadTree, "impacted regression", errors);
       const counts = regression.test_counts;
       if (!counts || !["total", "passed", "failed", "skipped"].every((key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0) ||
           counts.passed < 1 || counts.failed !== 0 || counts.passed + counts.failed + counts.skipped !== counts.total) {
@@ -875,7 +881,7 @@ function validateVerificationEvidence(project, finding, config, filename, expect
       const regressionLog = resolveEvidencePath(project, regression.log, errors, "impacted regression log");
       if (regressionLog && !hasRunMarkers(regressionLog, baseline.policy.impactedCommand, 0)) errors.push("impacted regression log 的 COMMAND 与命令不符或缺少唯一的 EXIT_CODE=0");
     }
-    if (regression.scope === "full" && regression.command?.trim() !== baseline.policy.fullCommand.trim()) {
+    if (regression.scope === "full" && regression.command !== baseline.policy.fullCommand) {
       errors.push("full regression.command 必须与 baseline Full test command 一致");
     }
   }
@@ -889,29 +895,29 @@ function validateVerificationEvidence(project, finding, config, filename, expect
   const verificationFull = evidence.full_test_suite;
   if (verificationFull) {
     errors.push(...validateFullRun(project, verificationFull, baseline.policy, "verification full evidence", expectedHeadTree));
-    if (typeof verificationFull.tested_commit !== "string" || !verificationFull.tested_commit.trim()) {
-      errors.push("verification full evidence 必须记录 tested_commit");
-    } else {
-      try {
-        if (gitTree(project, verificationFull.tested_commit).toLowerCase() !== String(verificationFull.tree_hash_after || "").toLowerCase()) {
-          errors.push("verification full evidence tree hash 与 tested_commit 不一致");
-        }
-        require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", verificationFull.tested_commit, "HEAD"], { cwd: project, stdio: "ignore" });
-      } catch (error) {
-        errors.push(`verification full tested_commit 无效或不在 HEAD 历史中：${error.message}`);
-      }
-    }
-    if (sameEvidenceFile(project, verificationFull.log, baseline.policy.baselineLog)) {
-      errors.push("verification full 必须有独立运行的日志，不能引用 baseline full 日志");
-    }
+    validateTestedCommit(git, verificationFull.tested_commit, verificationFull.tree_hash_after, "verification full evidence", errors);
     if (regression?.log !== verificationFull.log) errors.push("regression.log 必须与 verification full log 一致");
+  }
+  if (sameRunLog(project, regression?.log, baseline.policy.baselineLog)) {
+    errors.push("verification 必须有独立运行的日志，不能引用 baseline full 日志");
   }
   if (baseline.policy.tieringMode === "full-everywhere" && regression?.scope !== "full") {
     errors.push("full-everywhere 要求 verification regression.scope=full");
   }
   if (regression?.scope === "full") {
-    if (!verificationFull || regression.command?.trim() !== verificationFull.command?.trim()) {
+    if (!verificationFull || regression.command !== verificationFull.command) {
       errors.push("regression.scope=full 时必须提供同一命令的 verification full evidence");
+    } else {
+      for (const key of ["tested_commit", "tree_hash_before", "tree_hash_after"]) {
+        if (key in regression && (typeof regression[key] !== "string" ||
+            regression[key].toLowerCase() !== String(verificationFull[key]).toLowerCase())) {
+          errors.push(`regression.${key} 必须与 full_test_suite 一致`);
+        }
+      }
+      if ("test_counts" in regression && ["total", "passed", "failed", "skipped"].some(
+        key => regression.test_counts?.[key] !== verificationFull.test_counts?.[key])) {
+        errors.push("regression.test_counts 必须与 full_test_suite 一致");
+      }
     }
   }
   if (verificationFull && regression?.scope !== "full") {
@@ -923,12 +929,13 @@ function validateVerificationEvidence(project, finding, config, filename, expect
     if (!finding.commit || finding.commit === "none") errors.push("fixed finding 缺少修复 commit，无法核对 GREEN tree");
     else {
       try {
-        const fixTree = gitTree(project, finding.commit);
+        const fixTree = git.tree(finding.commit);
         const implementationPath = path.join(path.dirname(filename), "implementation-result.md");
         const impl = parseImplementationEvidence(project, implementationPath, fixTree, { finding, baseline });
         errors.push(...impl.errors);
-        if (sameEvidenceFile(project, verificationFull?.log, impl.run?.log)) {
-          errors.push("verification full 必须有独立运行的日志，不能引用实现者的 GREEN full 日志");
+        if (sameRunLog(project, regression?.log, impl.run?.log) ||
+            sameRunLog(project, regression?.log, impl.fastRun?.log)) {
+          errors.push("verification 必须有独立运行的日志，不能引用实现者的 GREEN 日志");
         }
         highRisk ||= impl.evidence?.risk_assessment === "high";
         if (baseline.policy.tieringMode === "progressive" && !impl.run) {
@@ -951,14 +958,7 @@ function validateVerificationEvidence(project, finding, config, filename, expect
     let validException = false;
     if (!fullRequired && exception && finding.commit && finding.commit !== "none" &&
         baseline.policy.baselineResult === "pass" && config?.baseline_head) {
-      try {
-        const { execFileSync } = require("node:child_process");
-        execFileSync("git", ["merge-base", "--is-ancestor", finding.commit, config.baseline_head], {
-          cwd: project,
-          stdio: "ignore",
-        });
-        validException = true;
-      } catch {}
+      validException = gitCommitIsAncestor(project, finding.commit, config.baseline_head);
     }
     if (fullRequired) {
       errors.push("P0/P1、高风险或 full-everywhere finding 必须由验证阶段重跑 full");
@@ -1000,6 +1000,8 @@ module.exports = {
   hasExactCommand,
   hasRunMarkers,
   sameEvidenceFile,
+  sameRunLog,
+  validateBatchResult,
   validateAdjacentLog,
   adjacentReportPath,
   isAdjacentReportName,
@@ -1007,6 +1009,8 @@ module.exports = {
   sha256File,
   sha256GitFile,
   gitTree,
+  gitCommitIsAncestor,
+  commitChecks,
   indexTree,
   safeIndexTree,
 };

@@ -281,7 +281,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 `progressive` 的 fast command 必须与 full command 不同，并声明 `Fast test profile`。该命令只供普通风险 P2/P3 finding 的逐项 GREEN 使用；P0/P1、高风险与 `already_fixed` 不适用。fast 可以缩放时间或数据量，但不能删除关键断言、修改生产默认值或把缩短命令作为 full 证据。缩放时必须记录 `retained_contracts` 与 `uncovered_semantics`：优先使用虚拟时钟验证定时逻辑；加速真实时间不能证明未受调度竞争影响；tmpfs 只能代表文件 API 行为，不能证明真实磁盘的持久性、崩溃或介质故障语义。轮末 full 仍使用 Full test command，不得排除慢速 I/O/稳定性测试。
 
-代码质量命令独立于测试范围分级，所有 tier 的每个修复提交都必须运行。执行仓库已有的 formatter、linter、type checker 或等价静态检查。质量检查不能因为 progressive 使用 fast 而跳过，也不能用只检查单个文件的命令替代 baseline 声明的范围，除非 baseline 明确记录了该范围。没有适用工具时才使用 `not_applicable: 原因`。
+代码质量命令独立于测试范围分级，所有 tier 的每个修复提交都必须运行。执行仓库已有的 formatter、linter、type checker 或等价静态检查。质量检查不能因为 progressive 使用 fast 而跳过，也不能用只检查单个文件的命令替代 baseline 声明的范围，除非 baseline 明确记录了该范围。没有适用工具时才使用 `not_applicable: 原因`。此时 `quality_checks` 填 `status: not_applicable`、原命令和 `reason`，省略 `exit_status` 或填 `null`。
 
 ## Machine-validated test evidence
 
@@ -343,7 +343,7 @@ JSON 顶层为 `full_suite`，字段沿用 GREEN full 并增加实测的完整�
 
 ### verification-result.md
 
-加入以下精确标题。对 impacted 回归填写完整 changed_paths、impacted_targets、impact_basis 和传递反向依赖闭包；full 回归也要提供 regression 与 full_test_suite 两个对象，且两者的命令和日志相同。fixed finding 在 default 模式必须有 `implementation_full_suite_status: pass`；progressive 普通风险 P2/P3 可为 `not_run`，但需 `implementation_fast_suite_status: pass`。高风险必须填写 risk_reason。
+加入以下精确标题。对 impacted 回归填写完整 changed_paths、impacted_targets、impact_basis 和传递反向依赖闭包；full 回归也要提供 regression 与 full_test_suite 两个对象，两者的命令、日志、提交、tree 与测试计数须一致。fixed finding 在 default 模式必须有 `implementation_full_suite_status: pass`；progressive 普通风险 P2/P3 可为 `not_run`，但需 `implementation_fast_suite_status: pass`。高风险必须填写 risk_reason。
 
 ~~~~markdown
 ## Reviewctl Verification Evidence
