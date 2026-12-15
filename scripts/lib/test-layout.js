@@ -105,11 +105,23 @@ function checkLayout(project, layout) {
   if (tracked.length) throw new Error("Review test root 包含已跟踪文件，请另选空的专用目录：" + layout.root);
 }
 
-// Never hide tracked changes. Only ignore untracked review files in the three dedicated directories.
+// Git status can miss local edits. ls-files -v uses lowercase for assume-unchanged
+// and S/s for skip-worktree. Read the index without changing either flag.
+function hiddenIndexPath(project, paths = []) {
+  const files = execFileSync("git", ["--no-optional-locks", "ls-files", "-v", "-z", "--", ...paths], {
+    cwd: project, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+  });
+  return /(?:^|\0)[a-zS] ([^\0]+)/.exec(files)?.[1];
+}
+
+// Outside evidence, only ignore untracked review files in the three dedicated directories.
 function projectClean(project, layout) {
   checkLayout(project, layout);
-  const status = execFileSync("git", ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none",
-    "--", ".", ":(exclude)" + EVIDENCE], { cwd: project, encoding: "utf8" });
+  const paths = [".", ":(exclude)" + EVIDENCE];
+  const hidden = hiddenIndexPath(project, paths);
+  if (hidden) throw new Error(`主工作树存在 assume-unchanged 或 skip-worktree 标记，无法确认 ${JSON.stringify(hidden)} 的内容，请保留本地改动并使用干净的完整检出`);
+  const status = execFileSync("git", ["--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
+    "--ignore-submodules=none", "--", ...paths], { cwd: project, encoding: "utf8" });
   return status.split("\0").every(line => !line || (line.startsWith("?? ") &&
     KINDS.some(kind => line.slice(3).startsWith(layout.root + "/" + kind + "/"))));
 }
@@ -134,6 +146,6 @@ function checkAdjacentFiles(project, paths, layout = DEFAULT_LAYOUT, allowMissin
 }
 
 module.exports = {
-  DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, checkDirectory, checkLayout, projectClean, isReviewArtifact, canContainInlineTests,
+  DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, checkDirectory, checkLayout, hiddenIndexPath, projectClean, isReviewArtifact, canContainInlineTests,
   isCandidateTestFile, isReproductionTestFile, isAdjacentTestFile, isFormalTestFile, validateAdjacentPaths, checkAdjacentFiles,
 };

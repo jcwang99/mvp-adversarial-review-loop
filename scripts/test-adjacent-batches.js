@@ -191,6 +191,32 @@ for (const scope of ["round", "all"]) {
   });
 }
 
+test("the history index distinguishes independent files, hard links and copied run IDs", t => {
+  const p = project(t);
+  const left = ".review-evidence/left.log";
+  const right = ".review-evidence/right.log";
+  const check = () => {
+    const errors = [];
+    policy.validateAdjacentHistory(p.root, {
+      rounds: [{ round: 1, adjacent_batch: { log: left } }],
+      final_audit: { preflight_batches: [{ attempt: 1, log: right }] },
+    }, errors);
+    return errors.join("\n");
+  };
+  p.write(left, "COMMAND=node --test\nEXIT_CODE=0\n");
+  const src = path.join(p.root, left);
+  const dst = path.join(p.root, right);
+  fs.linkSync(src, dst);
+  assert.match(check(), /独立运行/);
+  fs.unlinkSync(dst);
+  fs.copyFileSync(src, dst);
+  assert.equal(check(), "");
+  const id = "1".repeat(32);
+  p.write(left, `COMMAND=node --test\nREVIEWCTL_BEGIN=${id}\nEXIT_CODE=0\nREVIEWCTL_END=${id}\n`);
+  fs.copyFileSync(src, dst);
+  assert.match(check(), /独立运行/);
+});
+
 test("aggregate retries remember earlier rounds and allow identical independent unmarked logs", t => {
   const p = project(t);
   const plan = p.plan("all");

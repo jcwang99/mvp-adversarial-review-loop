@@ -293,6 +293,7 @@ reviewctl optimistic-promote --id ID
 
 1. 所有 accepted 项终结后 `advance --to round_decision`。CLI 结算轮次与预算，先查 `status --json` 的 `next_action`。
 2. `progressive` 每轮要求当前 HEAD 的 full 证据。已有有效 pass 就跳过登记。运行时、依赖、环境变量、外部服务、数据及长测条件均未变，且无新失败、flaky 或现场重跑要求时，先 `record-round-regression --reuse`。CLI 核对最近成功的 full（结构化基线、验证或轮末实跑）的 HEAD、产品工作区、baseline、证据及日志哈希。复用验证报告时，CLI 保存 `verification-full-<sha256>.md` 快照，允许下一轮重裁决后更新当前报告。保留原始日志，由主代理核实 Git 之外的输入。
+   - 产品文件带有 `assume-unchanged` 或 `skip-worktree` 时，即使 `git status` 为空，CLI 也无法确认工作区内容，会拒绝 `--reuse`。用 `git ls-files -v` 核对提示路径，保留本地改动和索引标记。稀疏检出可另用当前 HEAD 的干净完整工作树实跑 full。
    - 不能复用时，在干净的当前 HEAD 实跑一次 full。用独立日志和 JSON 登记 `record-round-regression --status pass|fail --evidence FILE`。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞回裁决。
 3. 按 §5.3 完成本轮相邻批测。相邻批测失败或阻塞会归档当前轮已通过的 full，清除复用资格。先解决阻塞、重测相邻计划，再补缺失的门禁。
 4. 选择下一步。
@@ -336,7 +337,9 @@ reviewctl optimistic-promote --id ID
 ### 6.2 第二阶段：定向复核
 
 - 第一阶段保存后，提供所有 accepted finding、未结的范围内 needs-evidence P0/P1、原始证据路径、修复测试路径和提交。
-- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。仅在本次终审已登记 `failed` 后，轮末 full、轮末相邻批测和终审前聚合批测可引用已脱离当前 HEAD 历史的 `started_head`。原提交必须存在且 tree 与各项记录一致，修复提交及其他历史证据仍须在当前 HEAD 历史中。
+- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。
+- 若本次终审已登记 `complete` 且 `new_issues=0`，随后用户执行 `git commit --amend` 使终审提交脱离当前 HEAD 历史，保留原登记和证据，执行 `advance --to report` 后只能 `finalize --status incomplete`，即使 tree 未变也不能收敛。
+- 上述收尾场景和本次已登记 `failed` 的场景允许轮末 full、轮末相邻批测和终审前聚合批测引用脱离当前 HEAD 历史的 `started_head`。原提交必须存在且 tree 与各项记录一致。修复提交及其他历史证据仍须在当前 HEAD 历史中。
 - 要求逐项复核修复有效性、回归、测试覆盖、遗留风险。
 - 在 `targeted-review.md` 的 `## Reviewctl Audit Evidence` 小节内写一个 JSON 代码块，顶层 `full_suite` 沿用轮末格式，包含 `tested_commit`。日志固定为本 attempt 的 `output-full-suite.log`。full 失败且发现新问题时记录 `fail`、实际非零退出码并转裁决；收敛要求最近一次终审 full 通过。
 - `blind-scan.md` 和 `targeted-review.md` 各在正文单独写一行 `review_status: complete`，缺口未补齐时按实际填 `partial` 或 `blocked`。两阶段均完成后运行 `reviewctl record-audit --attempt K --status complete --new-issues N --auditor NAME` 记录结果；审计代理身份写入 state 和 `blind-scan.md`。审计无法完成时可用 `--status failed` 记录（不要求两份报告），随后从 `final_audit` 进入 `report` 并 `finalize --status incomplete`；已记录的 attempt 不能覆盖。登记后按 CLI 提示显式运行 `advance --to report`（失败或无新问题）或 `advance --to adjudication`（完成且有新问题）。

@@ -782,7 +782,9 @@ function auditEvidence(project, attempt, errors, requiredCommit, state, data, ba
     errors.push(label + ": 终审 full 必须使用本次独立运行的日志");
   }
   if (run.status !== "pass" && !testPolicy.hasRunMarkers(log, baseline.policy.fullCommand, run.exit_status)) errors.push(label + ": 日志缺少唯一的精确 COMMAND 和 EXIT_CODE");
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(run.tested_commit) || !git.inHistory(run.tested_commit) ||
+  const archived = attempt === baseline.archivedAudit && run.tested_commit === state.final_audit.started_head;
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(run.tested_commit) ||
+      !(archived ? git.isCommit(run.tested_commit) : git.inHistory(run.tested_commit)) ||
       (requiredCommit && run.tested_commit !== requiredCommit)) {
     errors.push(label + ": tested_commit 无效或与被审计 HEAD 不符");
     return null;
@@ -854,8 +856,11 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
   const git = commitChecks(project);
   const baseline = { policy: baselinePolicy, errors: [], git };
   const currentAudit = state.final_audit.attempts.find(attempt => attempt.attempt === state.final_audit_attempt);
-  const failedAuditHead = ["final_audit", "report"].includes(state.current_phase) && currentAudit?.status === "failed"
-    ? state.final_audit.started_head : null;
+  const closing = ["final_audit", "report"].includes(state.current_phase);
+  const startedHead = state.final_audit.started_head;
+  const archivedAudit = closing && currentAudit?.status === "complete" && currentAudit.new_issues === 0 &&
+    currentAudit.full_evidence?.tested_commit === startedHead && !git.inHistory(startedHead) ? currentAudit : null;
+  const failedAuditHead = closing && (currentAudit?.status === "failed" || archivedAudit) ? startedHead : null;
   const hasBaseline = exists(baselinePath);
   const layout = baselinePolicy?.layout;
   try {
@@ -868,6 +873,7 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
     return { errors, warnings, coverage: coverage(data) };
   }
   testPolicy.validateAdjacentPromotions(project, state, data, errors);
+  testPolicy.validateAdjacentHistory(project, state, errors);
   if (state.current_phase !== "baseline" || !hasBaseline) errors.push(...policyErrors);
   if (hasBaseline && /\[TODO\]/.test(fs.readFileSync(baselinePath, "utf8"))) {
     warnings.push("baseline.md 仍有 [TODO]");
@@ -888,7 +894,7 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
   if (["final_audit", "report"].includes(state.current_phase) && state.final_audit_attempt > 0) {
     testPolicy.validateFinalAdjacentBatch(project, state, data, errors, state.final_audit_attempt, baselinePolicy, git, failedAuditHead);
   }
-  validateAudits(project, state, errors, data, baseline);
+  validateAudits(project, state, errors, data, { ...baseline, archivedAudit });
 
   for (const finding of data.findings) {
     validateFindingFiles(project, finding, errors, state, layout, git);

@@ -1702,8 +1702,11 @@ test("progressive round reuse accepts a verified finding's independent full run"
 test("progressive round reuse binds the original baseline run and refuses changed inputs", () => {
   const project = makeProject();
   write(project, "smoke.test.js", 'require("node:test")("smoke", () => {});\n');
-  testPolicyFixtures.git(project, ["add", "smoke.test.js"]);
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  write(project, ".review-evidence/notes.md", "review notes\n");
+  git("add", "-f", "smoke.test.js", ".review-evidence/notes.md");
   testPolicyFixtures.git(project, ["commit", "-qm", "add smoke test"]);
+  git("update-index", "--assume-unchanged", ".review-evidence/notes.md");
   init(project);
   const baseline = path.join(project, ".review-evidence/baseline.md");
   const policy = fs.readFileSync(baseline, "utf8").replace("Tiering mode: default", "Tiering mode: progressive");
@@ -1739,6 +1742,19 @@ test("progressive round reuse binds the original baseline run and refuses change
       write(project, "new-input.json", "{}\n");
       assert.match(String(run(project, reuse, { expectFail: true }).stderr), /未提交改动/);
       fs.unlinkSync(path.join(project, "new-input.json"));
+      for (const flag of ["assume-unchanged", "skip-worktree"]) {
+        git("update-index", "--" + flag, "smoke.test.js");
+        const local = 'throw new Error("local change");\n';
+        write(project, "smoke.test.js", local);
+        assert.equal(git("--no-optional-locks", "status", "--porcelain", "--", "smoke.test.js"), "");
+        const index = fs.readFileSync(path.join(project, ".git/index"));
+        const error = run(project, reuse, { expectFail: true });
+        assert.match(String(error.stderr), /assume-unchanged.*skip-worktree.*smoke\.test\.js/);
+        assert.deepEqual(fs.readFileSync(path.join(project, ".git/index")), index);
+        assert.equal(fs.readFileSync(path.join(project, "smoke.test.js"), "utf8"), local);
+        git("update-index", "--no-" + flag, "smoke.test.js");
+        git("restore", "--", "smoke.test.js");
+      }
     }
     run(project, reuse);
     const state = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8"));
@@ -2664,7 +2680,10 @@ test("a failed final audit can report INCOMPLETE", () => {
   assert.equal(state.overall_status, "incomplete");
 });
 
-for (const mode of ["default", "progressive"]) test(`a failed final audit keeps its round gates and preflight after amend but still requires the repair in history (${mode})`, () => {
+for (const [mode, status] of [
+  ["default", "failed"], ["progressive", "failed"],
+  ["default", "complete"], ["progressive", "complete"],
+]) test(`a ${status} final audit keeps its round gates and preflight after amend but still requires the repair in history (${mode})`, () => {
   const project = makeProject();
   const git = (...args) => testPolicyFixtures.git(project, args);
   init(project);
@@ -2706,20 +2725,43 @@ for (const mode of ["default", "progressive"]) test(`a failed final audit keeps 
   run(project, ["advance", "--to", "final_audit"]);
   const started = git("rev-parse", "HEAD");
   const tree = testPolicy.gitTree(project, started);
+  const record = ["record-audit", "--attempt", "1", "--status", status, "--new-issues", "0", "--auditor", "audit"];
+  const dir = ".review-evidence/round-2/final-audit/attempt-1";
+  const blind = "review_status: complete\nChecked the release.\n";
+  if (status === "complete") {
+    write(project, dir + "/blind-scan.md", blind);
+    testPolicyFixtures.writeAuditEvidence(project, dir);
+    run(project, record);
+  }
   git("commit", "--amend", "-qm", "corrected release notes");
   assert.equal(testPolicy.gitTree(project, "HEAD"), tree);
-  const invalid = String(run(project, ["validate"], { expectFail: true }).stderr);
-  assert.match(invalid, /round 1: adjacent batch tested_commit/);
-  if (mode === "progressive") {
-    assert.match(invalid, /round 1: regression gate tested_commit/);
-    assert.match(invalid, /round 2: regression gate tested_commit/);
+  if (status === "failed") {
+    const invalid = String(run(project, ["validate"], { expectFail: true }).stderr);
+    assert.match(invalid, /round 1: adjacent batch tested_commit/);
+    if (mode === "progressive") {
+      assert.match(invalid, /round 1: regression gate tested_commit/);
+      assert.match(invalid, /round 2: regression gate tested_commit/);
+    }
+    assert.match(invalid, /final audit attempt 1.*HEAD/);
+    run(project, record);
+  } else {
+    write(project, dir + "/blind-scan.md", blind + "Changed after registration.\n");
+    assert.match(String(run(project, ["advance", "--to", "report"], { expectFail: true }).stderr), /摘要不一致/);
+    write(project, dir + "/blind-scan.md", blind);
   }
-  assert.match(invalid, /final audit attempt 1.*HEAD/);
-  run(project, ["record-audit", "--attempt", "1", "--status", "failed", "--new-issues", "0", "--auditor", "audit"]);
-  run(project, ["advance", "--to", "report"]);
+  assert.match(run(project, ["advance", "--to", "report"]), /finalize --status incomplete/);
   run(project, ["validate"]);
-  run(project, ["finalize", "--status", "converged"], { expectFail: true });
+  for (const target of ["converged", "converged_with_manual_merge"]) {
+    const error = run(project, ["finalize", "--status", target], { expectFail: true });
+    if (status === "complete") assert.match(String(error.stderr), /终审提交.*HEAD/);
+  }
   run(project, ["finalize", "--status", "incomplete"]);
+  if (status === "complete") {
+    const audit = JSON.parse(run(project, ["status", "--json"])).state.final_audit.attempts[0];
+    assert.equal(audit.status, "complete");
+    assert.equal(audit.full_evidence.tested_commit, started);
+    assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), /终审提交.*HEAD/);
+  }
 
   const squashed = git("commit-tree", "HEAD^{tree}", "-p", fix + "^", "-m", "squash repair and checkpoint");
   git("checkout", "-q", "--detach", squashed);

@@ -254,12 +254,10 @@ function validateBatchResult(batch, paths, state, errors) {
 
 // Retries replace the live entry. A preflight can move to another round while
 // keeping its attempt number, leaving its numbered archives in the old round.
-function* adjacentHistory(project, state, errors) {
+function* archivedBatches(project, state, errors) {
   const preflights = state.final_audit.preflight_batches;
-  yield* preflights;
   const attempts = [null, ...preflights.map(item => item.attempt)];
   for (const round of state.rounds) {
-    if (round.adjacent_batch) yield round.adjacent_batch;
     for (const attempt of attempts) {
       const dir = path.dirname(adjacentReportPath(project, round.round, attempt));
       if (!fs.existsSync(dir)) continue;
@@ -275,6 +273,29 @@ function* adjacentHistory(project, state, errors) {
   }
 }
 
+// One index per validation. Distinct unmarked logs may have identical bytes.
+function validateAdjacentHistory(project, state, errors, pending = null) {
+  const live = [...state.final_audit.preflight_batches, ...state.rounds.map(round => round.adjacent_batch)].filter(Boolean);
+  if (!live.length && !pending) return;
+  const files = new Set();
+  const runs = new Set();
+  function index(batch, check) {
+    const file = resolveEvidencePath(project, batch.log, [], "adjacent batch log");
+    if (!file) return;
+    const { dev, ino } = fs.statSync(file, { bigint: true });
+    const key = `${dev}:${ino}`;
+    const id = logFooterId(file);
+    if (check && (files.has(key) || (id && runs.has(id)))) {
+      errors.push(`相邻批测必须使用本次独立运行的日志，重跑请使用新的 --log 路径：${batch.log}`);
+    }
+    files.add(key);
+    if (id) runs.add(id);
+  }
+  for (const archived of archivedBatches(project, state, errors)) index(archived, false);
+  for (const batch of live) index(batch, !pending);
+  if (pending) index(pending, true);
+}
+
 function validateAdjacentLog(project, batch, state, round = batch.round ?? state.current_round) {
   const errors = [];
   const logPath = resolveEvidencePath(project, batch.log, errors, "adjacent batch log");
@@ -287,13 +308,6 @@ function validateAdjacentLog(project, batch, state, round = batch.round ?? state
     if (!hasExactCommand(fs.readFileSync(logPath, "utf8"), batch.command)) errors.push("adjacent batch log COMMAND 与展开后的命令不一致");
   } else if (!hasRunMarkers(logPath, batch.command, batch.exit_status)) {
     errors.push("adjacent batch log 必须记录唯一、精确的 COMMAND 和 EXIT_CODE");
-  }
-  for (const prior of adjacentHistory(project, state, errors)) {
-    // During validation the live batch itself is in state. During registration it isn't.
-    if (prior !== batch && sameRunLog(project, prior.log, logPath)) {
-      errors.push("相邻批测必须使用本次独立运行的日志，重跑请使用新的 --log 路径");
-      break;
-    }
   }
   return errors;
 }
@@ -378,7 +392,10 @@ function sameEvidenceFile(project, first, second) {
 // even for large suites and commands with thousands of selectors.
 function runId(project, file) {
   const filename = resolveEvidencePath(project, file, [], "log");
-  if (!filename) return null;
+  return filename && logFooterId(filename);
+}
+
+function logFooterId(filename) {
   const fd = fs.openSync(filename, "r");
   try {
     const tail = Buffer.alloc(64);
@@ -1075,6 +1092,7 @@ module.exports = {
   findingLogs,
   validateBatchResult,
   validateAdjacentLog,
+  validateAdjacentHistory,
   adjacentReportPath,
   isAdjacentReportName,
   validateAdjacentPromotions,

@@ -5,7 +5,7 @@ const path = require("node:path");
 const readline = require("node:readline/promises");
 const { execFileSync, spawnSync } = require("node:child_process");
 const testPolicy = require("./lib/test-policy");
-const { DEFAULT_ROOT, checkLayout, checkAdjacentFiles, projectClean, isReviewArtifact } = require("./lib/test-layout");
+const { DEFAULT_ROOT, checkLayout, checkAdjacentFiles, hiddenIndexPath, projectClean, isReviewArtifact } = require("./lib/test-layout");
 
 const {
   EVIDENCE,
@@ -411,6 +411,7 @@ function commandRecordAdjacentBatch(flags, final = false) {
   if (testPolicy.gitTree(project, batch.tested_commit) !== batch.tree_hash.toLowerCase()) fail("tree-hash 必须匹配 tested-commit 的 tree");
   testPolicy.validateBatchResult(batch, paths, state, errors);
   errors.push(...testPolicy.validateAdjacentLog(project, batch, state));
+  testPolicy.validateAdjacentHistory(project, state, errors, batch);
   if (errors.length) fail(errors.join("; "));
   batch.log_sha256 = testPolicy.sha256File(path.resolve(project, batch.log));
 
@@ -965,13 +966,8 @@ function gitOutput(project, args) {
 }
 
 function gitStatusClean(project, { log, archives } = {}) {
-  // status can miss local edits. ls-files -v uses lowercase for assume-unchanged
-  // and S/s for skip-worktree. Scan the index once without changing either flag.
-  const files = execFileSync("git", ["--no-optional-locks", "ls-files", "-v", "-z"], {
-    cwd: project, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
-  });
-  const hidden = /(?:^|\0)[a-zS] ([^\0]+)/.exec(files);
-  if (hidden) fail(`候选 worktree 存在 assume-unchanged 或 skip-worktree 标记，无法确认文件内容，请保留现场并核对 ${JSON.stringify(hidden[1])}`);
+  const hidden = hiddenIndexPath(project);
+  if (hidden) fail(`候选 worktree 存在 assume-unchanged 或 skip-worktree 标记，无法确认文件内容，请保留现场并核对 ${JSON.stringify(hidden)}`);
 
   const args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"];
   if (archives) args.push("--ignored=traditional");
@@ -1945,7 +1941,9 @@ function commandAdvance(flags) {
         fail("终审仍有新问题，必须先回到 adjudication 处理后再 report");
       }
       state.final_audit.reentry_pending = false;
-      event(state, "report", "运行 reviewctl finalize --status ...");
+      event(state, "report", gitCommitIsAncestor(project, audit.full_evidence.tested_commit)
+        ? "运行 reviewctl finalize --status ..."
+        : "终审提交不在当前 HEAD 历史中，运行 reviewctl finalize --status incomplete");
     }
   } else if (from === "round_decision" && target === "report") {
     if (!state.final_audit.reentry_pending) {
@@ -2094,7 +2092,9 @@ function commandFinalize(flags) {
   const ackEmptyCoverage = boolFlag(flags["ack-empty-coverage"], "ack-empty-coverage");
   const reasons = convergenceReasons(state, config, data, target, { ackEmptyCoverage });
   const auditedCommit = lastAudit(state)?.full_evidence?.tested_commit;
-  if (auditedCommit && gitCommitIsAncestor(project, auditedCommit) && gitNameOnlyPaths(project,
+  if (auditedCommit && !gitCommitIsAncestor(project, auditedCommit)) {
+    reasons.push(`终审提交 ${auditedCommit} 不在当前 HEAD 历史中`);
+  } else if (auditedCommit && gitNameOnlyPaths(project,
       ["diff", "--name-only", "-z", auditedCommit, "HEAD", "--", ".", ":(exclude).review-evidence"]).length) {
     reasons.push("最终审计后项目提交内容发生变化");
   }
