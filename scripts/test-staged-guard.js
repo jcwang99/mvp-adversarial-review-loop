@@ -54,12 +54,12 @@ function stageRepair(dir) {
   git(dir, ["add", "source.js"]);
   write(dir, "source.js", both);
 }
-function guard(dir, state) {
+function guard(dir, state, tests = []) {
   testPolicyFixtures.writeBaseline(dir);
   testPolicyFixtures.writeGreenEvidence(dir, evidenceDir, testPolicyFixtures.git(dir, ['write-tree']));
   const indexBefore = fs.readFileSync(path.join(dir, ".git/index"));
   const workingBefore = fs.readFileSync(path.join(dir, "source.js"));
-  const errors = guardCommit(dir, id, [], data, state);
+  const errors = guardCommit(dir, id, tests, data, state);
   assert.deepEqual(fs.readFileSync(path.join(dir, ".git/index")), indexBefore, "guard must not write index");
   assert.deepEqual(fs.readFileSync(path.join(dir, "source.js")), workingBefore, "guard must preserve user changes");
   return errors;
@@ -114,6 +114,23 @@ try {
     git(dir, ["commit", "-qm", "other change"]);
     stageRepair(dir);
     blocked(dir, state, /HEAD 已变化/);
+  });
+  test("a clean starting index still pins HEAD", (dir, state) => {
+    git(dir, ["restore", "--staged", "source.js"]);
+    captureStagedBaseline(dir, state);
+    git(dir, ["commit", "--allow-empty", "-qm", "new head"]);
+    stageRepair(dir);
+    blocked(dir, state, /HEAD 已变化/);
+  });
+  test("staged deletion does not count as a formal test", (dir, state) => {
+    git(dir, ["restore", "--staged", "source.js"]);
+    write(dir, "fix.test.js", "// existing test\n");
+    git(dir, ["add", "fix.test.js"]);
+    git(dir, ["commit", "-qm", "existing test"]);
+    captureStagedBaseline(dir, state);
+    stageRepair(dir);
+    git(dir, ["rm", "--cached", "fix.test.js"]);
+    assert.match(guard(dir, state, ["fix.test.js"]).join("\n"), /暂存的测试必须是普通文件/);
   });
   test("binary content is conservatively rejected", (dir, state) => {
     write(dir, "source.js", Buffer.from("binary\0user"));

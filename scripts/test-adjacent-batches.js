@@ -103,6 +103,26 @@ test("round plan runs only that round; aggregate detects a regression in an earl
   assert.equal(fs.existsSync(path.join(p.root, aggregate.log)), true);
 });
 
+test("an exhausted audit validates the preflight against its own commit and selection", t => {
+  const p = project(t);
+  const run = p.execute("all");
+  p.record(run);
+  const state = p.readState();
+  const data = p.readData();
+  state.current_phase = "report";
+  const audit = { attempt: 1, full_evidence: { tested_commit: p.git("rev-parse", "HEAD") } };
+  state.final_audit.attempts = [audit];
+  data.findings.push({ source: "final-audit", audit_attempt: 1, decision: "accepted" });
+  state.adjacent_registry.push({ test_path: "tests/review/verifications/r2_f002_new_adjacent.test.js", round: 2, finding_id: "R2-F002-FUNC" });
+  p.git("commit", "--allow-empty", "-qm", "post-audit fix");
+  const errors = [];
+  policy.validateFinalAdjacentBatch(p.root, state, data, errors, 1);
+  assert.deepEqual(errors, []);
+  audit.full_evidence.tested_commit = p.git("rev-parse", "HEAD");
+  policy.validateFinalAdjacentBatch(p.root, state, data, errors, 1);
+  assert.match(errors.join(" "), /审计提交/);
+});
+
 test("aggregate evidence rejects stale HEAD, changed tests, mismatched command and missing audit attempt", (t) => {
   const p = project(t);
   const run = p.execute("all");
@@ -220,6 +240,18 @@ test("re-adjudication cannot erase previously registered adjacent tests", (t) =>
   assert.equal(p.plan("round").test_paths.length, 2);
 });
 
+test("planning and both batch records reject a replaced test before hashing", t => {
+  const p = project(t);
+  const round = p.execute("round");
+  const aggregate = p.execute("all");
+  const file = path.join(p.root, round.test_paths[0]);
+  fs.unlinkSync(file);
+  fs.mkdirSync(file);
+  assert.throws(() => p.plan("round"), /普通文件/);
+  assert.throws(() => p.recordRound(round), /普通文件/);
+  assert.throws(() => p.record(aggregate), /普通文件/);
+});
+
 test("baseline rejects a directory-only command without exact path substitution", (t) => {
   const p = project(t);
   const file = path.join(p.root, ".review-evidence/baseline.md");
@@ -227,15 +259,50 @@ test("baseline rejects a directory-only command without exact path substitution"
   assert.throws(() => p.cli("adjacent-plan", "--scope", "all"), /test_paths/);
 });
 
-test("adjacent Cargo targets require a path-aware runner", (t) => {
+test("Cargo requires explicit target selectors or a path-aware runner", (t) => {
   const p = project(t);
   const file = path.join(p.root, ".review-evidence/baseline.md");
   const baseline = fs.readFileSync(file, "utf8");
   fs.writeFileSync(file, baseline.replace("node --test {test_paths}", "cargo test --features review --test {test_paths}"));
   assert.throws(() => p.plan("all"), /cargo.*--test.*目标名/i);
+  fs.writeFileSync(file, baseline.replace("node --test {test_paths}", "cargo test {test_stems}") + "- Adjacent selector flag: --test\n");
+  const parsed = policy.parseBaselinePolicy(p.root);
+  assert.deepEqual(parsed.errors, []);
+  const targets = ["r2_f001_case_adjacent_a", "r2_f001_case_adjacent_b"];
+  assert.equal(policy.expandAdjacentCommand(parsed.policy, targets.map(name => "tests/review/verifications/" + name + ".rs")),
+    "cargo test --test " + targets.join(" --test "));
   fs.writeFileSync(file, baseline.replace("node --test {test_paths}", "node run-adjacent.js {test_paths}"));
   const plan = p.plan("all");
   assert.equal(plan.command, "node run-adjacent.js " + plan.test_paths.join(" "));
+});
+
+test("project selectors use one flag per stem and reject collisions and unsafe layouts", (t) => {
+  const p = project(t);
+  const file = path.join(p.root, ".review-evidence/baseline.md");
+  const baseline = fs.readFileSync(file, "utf8");
+  const set = value => fs.writeFileSync(file, baseline + value + "\n");
+  for (const dir of ["../other", ".", "/", "src/./x", "a//b", "a & b", ".git/internal", ".review-evidence", "--list"]) {
+    set("- Review test root: " + dir);
+    assert.throws(() => p.plan("all"), /Review test root/);
+  }
+  for (const pattern of ["", "*", "{name}", "{name}.py, ", "../{name}.py", "{name}{name}.py"]) {
+    set("- Test file patterns: " + pattern);
+    assert.throws(() => p.plan("all"), /Test file patterns/);
+  }
+  set("- Adjacent selector flag: --test --extra");
+  assert.throws(() => p.plan("all"), /Adjacent selector flag/);
+  fs.writeFileSync(file, baseline.replace("node --test {test_paths}", "node runner.js {test_stems}") +
+    "- Adjacent selector flag: --select\n");
+  p.write("runner.js", "require('node:assert/strict').deepEqual(process.argv.slice(2), " +
+    JSON.stringify(["--select", "r2_f001_func_adjacent_edge.test", "--select", "r2_f001_func_adjacent_normal.test"]) + ");\n");
+  const plan = p.plan("round");
+  const log = ".review-evidence/selectors.log";
+  p.cli("run-logged", "--log", log, "--command", plan.command);
+  p.recordRound({ ...plan, log, testCount: 2 });
+  assert.equal(p.roundErrors(2), "");
+  const parsed = policy.parseBaselinePolicy(p.root).policy;
+  const first = plan.test_paths[0];
+  assert.throws(() => policy.expandAdjacentCommand(parsed, [first, first.replace(".js", ".ts")]), /重复/);
 });
 
 test("baseline rejects extra paths and shell failure suppression after the placeholder", (t) => {
@@ -321,6 +388,34 @@ test("round full evidence rejects a fast command log before the result can be re
   assert.equal(p.readState().rounds[1].regression_gate.reused_from, "round-2");
 });
 
+test("a failed full cannot be overwritten with an earlier successful run", t => {
+  const p = project(t);
+  const baseline = path.join(p.root, ".review-evidence/baseline.md");
+  fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8").replace("Tiering mode: default", "Tiering mode: progressive"));
+  const dir = ".review-evidence/round-2/";
+  const suite = fixtures.fullSuite(p.root, dir, policy.gitTree(p.root, "HEAD"), dir + "first.log");
+  suite.tested_commit = p.git("rev-parse", "HEAD");
+  const token = "1234".repeat(8);
+  p.write(suite.log, "COMMAND=node --test\nREVIEWCTL_BEGIN=" + token + "\nEXIT_CODE=0\nREVIEWCTL_END=" + token + "\n");
+  p.write(dir + "first.json", JSON.stringify({ full_suite: suite }));
+  const record = name => p.cli("record-round-regression", "--status", "pass", "--evidence", dir + name);
+  record("first.json");
+  p.write(dir + "fail.log", "COMMAND=node --test\nEXIT_CODE=1\n");
+  p.write(dir + "fail.json", JSON.stringify({ full_suite: { ...suite, status: "fail", exit_status: 1, log: dir + "fail.log" } }));
+  p.cli("record-round-regression", "--status", "fail", "--evidence", dir + "fail.json");
+  assert.throws(() => p.cli("record-round-regression", "--reuse"), /没有可复用/);
+  assert.throws(() => record("first.json"), /独立日志/);
+  p.write(dir + "second.json", JSON.stringify({ full_suite: suite }));
+  assert.throws(() => record("second.json"), /独立日志/);
+  fs.copyFileSync(path.join(p.root, suite.log), path.join(p.root, dir, "copied.log"));
+  p.write(dir + "copied.json", JSON.stringify({ full_suite: { ...suite, log: dir + "copied.log" } }));
+  assert.throws(() => record("copied.json"), /独立日志/);
+  assert.equal(p.readState().rounds[1].regression_gate.status, "fail");
+  p.write(dir + "new.log", "COMMAND=node --test\nEXIT_CODE=0\n");
+  p.write(dir + "new.json", JSON.stringify({ full_suite: { ...suite, log: dir + "new.log" } }));
+  record("new.json");
+});
+
 test("baseline requires one full command and one successful exit", (t) => {
   const p = project(t);
   const log = ".review-evidence/baseline-full.log";
@@ -358,10 +453,10 @@ test("fast and impacted evidence require at least one test to pass", (t) => {
 test("verification and command expansion share the canonical adjacent path check", () => {
   const file = "tests/review/verifications/round-1/normal.test.js";
   policy.validateAdjacentPaths([]);
-  assert.equal(policy.expandAdjacentCommand("runner {test_paths}", [file]), `runner ${file}`);
+  assert.equal(policy.expandAdjacentCommand({ adjacentCommand: "runner {test_paths}" }, [file]), `runner ${file}`);
   for (const paths of [[file, file], [file.replace("round-1", "..")], [file.replace("/normal", "//normal")], [null], null]) {
     assert.throws(() => policy.validateAdjacentPaths(paths), /相邻测试/);
-    assert.throws(() => policy.expandAdjacentCommand("runner {test_paths}", paths), /相邻测试/);
+    assert.throws(() => policy.expandAdjacentCommand({ adjacentCommand: "runner {test_paths}" }, paths), /相邻测试/);
   }
 });
 

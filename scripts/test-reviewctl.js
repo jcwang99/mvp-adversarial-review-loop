@@ -42,7 +42,7 @@ function run(project, args, { expectFail = false } = {}) {
         const adjacent = findings.filter((finding) => finding.adjacent_round === state.current_round && finding.verification === "pass" && (finding.adjacent_tests || []).length > 0);
         if (adjacent.length) {
           const paths = [...new Set(adjacent.flatMap((finding) => finding.adjacent_tests))].sort();
-          const command = testPolicy.expandAdjacentCommand("node --test {test_paths}", paths);
+          const command = testPolicy.expandAdjacentCommand(testPolicy.parseBaselinePolicy(project).policy, paths);
           const log = `.review-evidence/round-${state.current_round}/adjacent-auto-${Date.now()}.log`;
           write(project, log, `COMMAND=${command}\nEXIT_CODE=0\n`);
           const tree = testPolicyFixtures.git(project, ["rev-parse", "HEAD^{tree}"]);
@@ -51,7 +51,7 @@ function run(project, args, { expectFail = false } = {}) {
         }
         const allPaths = testPolicy.adjacentTestPaths(state, project);
         if (args[args.indexOf("--to") + 1] === "final_audit" && allPaths.length) {
-          const command = testPolicy.expandAdjacentCommand("node --test {test_paths}", allPaths);
+          const command = testPolicy.expandAdjacentCommand(testPolicy.parseBaselinePolicy(project).policy, allPaths);
           const log = `.review-evidence/final-adjacent-${state.final_audit_attempt + 1}-${Date.now()}.log`;
           write(project, log, `COMMAND=${command}\nEXIT_CODE=0\n`);
           execFileSync(process.execPath, [CLI, "record-final-adjacent-batch", "--attempt", String(state.final_audit_attempt + 1), "--status", "pass", "--command", command, "--exit-status", "0", "--tree-hash", testPolicy.gitTree(project, "HEAD"), "--tested-commit", testPolicyFixtures.git(project, ["rev-parse", "HEAD"]), "--log", log, "--test-count", String(allPaths.length), "--failed-count", "0", "--project", project], { cwd: project, stdio: "ignore" });
@@ -66,9 +66,8 @@ function run(project, args, { expectFail = false } = {}) {
       ? args[evidenceArg + 1]
       : `.review-evidence/round-${id.match(/^R(\d+)-/)?.[1]}/${id}`;
     const replayPath = path.join(project, evidence, "replay-review.md");
-    const testCandidate = fs.existsSync(path.join(project, evidence, "reproduce.test.js"))
-      ? "reproduce.test.js"
-      : "manual-steps.md";
+    const testCandidate = (fs.existsSync(replayPath) && fs.readdirSync(path.join(project, evidence))
+      .find(file => /^reproduce\./.test(file))) || "manual-steps.md";
     const testPath = path.join(project, evidence, testCandidate);
     if (fs.existsSync(replayPath) && fs.existsSync(testPath)) {
       execFileSync("git", ["add", "-f", "--", path.relative(project, testPath)], { cwd: project });
@@ -942,6 +941,52 @@ test("prior-round deferred can be included without duplicating the finding", () 
   assert.equal(data.findings[0].deferred_review_round, 2);
 });
 
+test("prior-round deferred still needs counter-evidence after include and cannot_fix", () => {
+  const project = makeProject();
+  init(project, 3);
+  const { evidence } = setupDeferredFinding(project);
+  startAdjudication(project, 2);
+  const id = "R1-F001-PERF";
+  const review = ["record-deferred-review", "--id", id, "--action"];
+  write(project, `${evidence}/adjudication.md`, "**Status**: accepted\n");
+  write(project, "tests/review/reproductions/r1_f001_perf.test.js", "// formal repro\n");
+  run(project, [...review, "include", "--reason", "now in scope"]);
+  run(project, ["advance", "--to", "repair", "--finding", id]);
+  write(project, `${evidence}/implementation-result.md`, "Cannot reproduce the original claim.\n");
+  run(project, ["record-implementation", "--id", id, "--status", "cannot_fix", "--reason", "recheck claim"]);
+  run(project, ["advance", "--to", "adjudication"]);
+
+  write(project, `${evidence}/adjudication.md`, "**Status**: rejected\n");
+  const reject = ["record-finding", "--id", id, "--role", "PERF", "--original-id", "PERF-001",
+    "--severity", "P2", "--decision", "rejected", "--reproduced", "false",
+    "--reproduction-status", "not-reproduced", "--change-origin", "pre-existing"];
+  assert.match(String(run(project, reject, { expectFail: true }).stderr), /deferred-review/);
+  const change = [...reject, "--deferred-review-action", "reject", "--deferred-review-reason", "independent replay"];
+  assert.match(String(run(project, change, { expectFail: true }).stderr), /not-reproduced/);
+  const replay = `${evidence}/replay-review.md`;
+  const previous = fs.readFileSync(path.join(project, replay), "utf8");
+  write(project, replay, previous + "\n**Status**: not-reproduced\n");
+  assert.match(String(run(project, change, { expectFail: true }).stderr), /not-reproduced/);
+  const corrected = previous.replace("Status**: reproduced", "Status**: not-reproduced");
+  write(project, replay, corrected);
+  run(project, [...review, "reject", "--reason", "independent replay"]);
+  write(project, replay, previous);
+  assert.match(String(run(project, ["advance", "--to", "round_decision"], { expectFail: true }).stderr), /not-reproduced/);
+  write(project, replay, corrected);
+  const data = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json")));
+  const [finding] = data.findings;
+  assert.equal(finding.decision, "rejected");
+  assert.equal(finding.deferred_review_action, "reject");
+  assert.equal(finding.deferred_review_round, 2);
+  assert.equal(finding.deferred_review_reason, "independent replay");
+  finding.deferred_review_action = "include";
+  writeJson(project, ".review-evidence/findings.json", data);
+  assert.match(String(run(project, ["advance", "--to", "round_decision"], { expectFail: true }).stderr), /include.*rejected/);
+  finding.deferred_review_action = "reject";
+  writeJson(project, ".review-evidence/findings.json", data);
+  run(project, ["advance", "--to", "round_decision"]);
+});
+
 test("prior-round deferred can be rejected with counter-evidence", () => {
   const project = makeProject();
   init(project, 2);
@@ -1545,7 +1590,7 @@ test("progressive round reuse binds the original baseline run and refuses change
   assert.match(String(run(project, reuse, { expectFail: true }).stderr), /没有可复用/);
 });
 
-test("two unchanged progressive rounds reach a report with two real full-suite invocations", () => {
+for (const issues of [0, 1]) test(`two unchanged progressive rounds reach a report with two real full-suite invocations (rejected=${issues})`, () => {
   const project = makeProject();
   const counter = ".review-evidence/full-invocations.txt";
   write(project, "contract.test.js", 'require("node:test")("contract", () => require("node:fs").appendFileSync("' + counter + '", "run\\n"));\n');
@@ -1576,7 +1621,22 @@ test("two unchanged progressive rounds reach a report with two real full-suite i
   write(project, dir + "/blind-scan.md", "Checked the project contract. No findings.\n");
   const evidence = runFull(dir + "/output-full-suite.log");
   write(project, dir + "/targeted-review.md", "### Overall Status\n**Status**: pass\n\n## Reviewctl Audit Evidence\n~~~json\n" + JSON.stringify(evidence) + "\n~~~\n");
-  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "0", "--auditor", "audit-1"]);
+  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", String(issues), "--auditor", "audit-1"]);
+  if (issues) {
+    run(project, ["advance", "--to", "adjudication"]);
+    const finding = ".review-evidence/round-2/R2-F001-FUNC";
+    const replay = finding + "/manual-steps.md";
+    write(project, finding + "/counterexample.md", "Report a possible issue.\n");
+    write(project, finding + "/adjudication.md", "**Status**: rejected\n");
+    write(project, replay, "Check contract: no discrepancy.\n");
+    const proof = { tested_commit: head, tested_tree_hash: tree, test_path: replay,
+      test_sha256: testPolicy.sha256File(path.join(project, replay)), command: "manual", exit_status: null };
+    write(project, finding + "/replay-review.md", "**Status**: not-reproduced\n## Reviewctl Replay Evidence\n~~~json\n" + JSON.stringify(proof) + "\n~~~\n");
+    execFileSync(process.execPath, [CLI, "record-finding", "--id", "R2-F001-FUNC", "--role", "FUNC", "--original-id", "FA-001",
+      "--severity", "P2", "--decision", "rejected", "--reproduced", "false", "--reproduction-status", "not-reproduced",
+      "--change-origin", "pre-existing", "--source", "final-audit", "--audit-attempt", "1"], { cwd: project });
+    run(project, ["advance", "--to", "round_decision"]);
+  }
   run(project, ["advance", "--to", "report"]);
   run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"]);
   assert.equal(fs.readFileSync(path.join(project, counter), "utf8"), "run\nrun\n");
@@ -1804,7 +1864,98 @@ test("coverage reports adjusted counterexample coverage", () => {
   assert.match(output, /coverage/i);
 });
 
+test("project test layout governs the whole workflow and keeps temporary files out of commits", () => {
+  const project = makeProject();
+  init(project);
+  const baseline = path.join(project, ".review-evidence/baseline.md");
+  const layout = "- Review test root: modules/app/.review\n- Test file patterns: test_{name}.py, {name}IT.java, {name}.check.mjs\n";
+  fs.appendFileSync(baseline, layout);
+  const root = "modules/app/.review";
+  const candidate = root + "/candidates/test_r1_func_001.py";
+  const reproduction = root + "/reproductions/test_r1_f001_case.py";
+  const id = "R1-F001-FUNC";
+  const evidence = ".review-evidence/round-1/" + id;
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  run(project, ["advance", "--to", "review"]);
+  addRoundHandoffs(project, 1);
+  addCandidate(project, 1, "FUNC-001");
+  const handoffFile = ".review-evidence/round-1/inbox/functionality/FUNC-001/handoff.json";
+  const handoff = JSON.parse(fs.readFileSync(path.join(project, handoffFile)));
+  handoff.findings[0].reproduction_file = candidate;
+  writeJson(project, handoffFile, handoff);
+  write(project, candidate, "assert True\n");
+  run(project, ["advance", "--to", "adjudication"]);
+  write(project, evidence + "/counterexample.md", "Counterexample\n");
+  write(project, evidence + "/adjudication.md", "**Status**: accepted\n");
+  write(project, evidence + "/replay-review.md", "**Status**: reproduced\n");
+  write(project, evidence + "/reproduce.py", "assert True\n");
+  write(project, reproduction, "assert True\n");
+  fs.unlinkSync(path.join(project, candidate));
+  run(project, ["record-finding", "--id", id, "--role", "FUNC", "--original-id", "FUNC-001",
+    "--severity", "P2", "--decision", "accepted", "--reproduced", "true",
+    "--reproduction-status", "reproduced", "--change-origin", "pre-existing"]);
+  run(project, ["advance", "--to", "repair"]);
+  const formal = "modules/app/src/test/java/LoginIT.java";
+  const source = "modules/app/src/main/java/Login.java";
+  write(project, formal, "class LoginIT {}\n");
+  write(project, source, "class Login {}\n");
+  write(project, evidence + "/implementation-result.md", "RED then GREEN\n");
+  const guard = ["guard-commit", "--finding", id, "--test", formal];
+  const green = () => testPolicyFixtures.writeGreenEvidence(project, evidence, git("write-tree"));
+  git("add", formal);
+  green();
+  assert.match(String(run(project, guard, { expectFail: true }).stderr), /没有源代码改动/);
+  git("add", source, reproduction);
+  green();
+  assert.match(String(run(project, guard, { expectFail: true }).stderr), /不能包含.*reproductions/);
+  git("restore", "--staged", reproduction);
+  green();
+  run(project, guard);
+  git("commit", "-qm", "fix with project-native tests");
+  run(project, ["record-implementation", "--id", id, "--status", "fixed", "--commit", git("rev-parse", "HEAD"), "--test", formal]);
+  run(project, ["advance", "--to", "verification"]);
+  write(project, evidence + "/verification-result.md", "**Final Verdict**: pass\n");
+  const paths = ["edge", "normal"].map(kind => root + "/verifications/r1_f001_" + kind + "_adjacent.check.mjs");
+  for (const file of paths) write(project, file, 'import test from "node:test"; test("adjacent", () => {});\n');
+  const original = fs.readFileSync(baseline, "utf8");
+  fs.writeFileSync(baseline, original.replace("{test_paths}", "{test_stems}").replace("{name}.check.mjs", "{name}.check.mjs, {name}.check.js"));
+  const duplicate = paths[0].replace(".mjs", ".js");
+  write(project, duplicate, "// same selector\n");
+  const collision = run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-test", paths[0], "--adjacent-test", duplicate], { expectFail: true });
+  assert.match(String(collision.stderr), /选择器重复/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"))).adjacent_registry, []);
+  fs.unlinkSync(path.join(project, duplicate));
+  fs.writeFileSync(baseline, original);
+  write(project, root + "/reproductions/__pycache__/test_r1_f001_case.pyc", "cache");
+  run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-test", paths[0], "--adjacent-test", paths[1]]);
+  run(project, ["advance", "--to", "round_decision"]);
+  const plan = JSON.parse(run(project, ["adjacent-plan", "--scope", "round"]));
+  assert.deepEqual(plan.test_paths, paths);
+  assert.equal(plan.command, "node --test " + paths.join(" "));
+  const log = ".review-evidence/round-1/custom.log";
+  run(project, ["run-logged", "--command", plan.command, "--log", log]);
+  assert.match(fs.readFileSync(path.join(project, log), "utf8"), /^(?:# pass|ℹ pass) 2$/m);
+  run(project, ["record-adjacent-batch", "--status", "pass", "--command", plan.command, "--exit-status", "0",
+    "--tree-hash", git("rev-parse", "HEAD^{tree}"), "--tested-commit", git("rev-parse", "HEAD"),
+    "--log", log, "--test-count", "2", "--failed-count", "0"]);
+  run(project, ["validate"]);
+  assert.deepEqual(JSON.parse(run(project, ["adjacent-plan", "--scope", "all"])).test_paths, paths);
+});
+
 test("test file naming supports final audit and multiple languages", () => {
+  for (const name of ["test_login.py", "test_login.cpp", "LoginTests.cs", "LoginTest.java", "auth_test.go", "spec_login.rb"]) {
+    assert.ok(isFormalTestFile(name), name);
+  }
+  assert.ok(isCandidateTestFile("test_r1_func_001.py"));
+  assert.ok(isReproductionTestFile("test_r1_f001_login.py"));
+  assert.ok(isAdjacentTestFile("test_r1_f001_login_adjacent.py"));
+  assert.ok(!isFormalTestFile("src/../test_login.py"));
+  const { hasRepairChange } = require("./lib/validate");
+  const inline = file => hasRepairChange([file], null, false, [file]);
+  assert.equal(inline("src/lib.rs"), true);
+  assert.equal(inline("src/login.test.js"), false);
+  assert.equal(inline("pkg/login_test.go"), false);
+  assert.equal(hasRepairChange(["src/lib.zig"], null, false, ["src/lib.zig"], { patterns: ["{name}.zig"] }), true);
   assert.ok(isCandidateTestFile("r1_sec_001.test.js"));
   assert.ok(isCandidateTestFile("r1_finalaudit_fa-001.test.js"));
   assert.ok(isCandidateTestFile("r1_perf_001_test.py"));
@@ -1824,7 +1975,9 @@ test("test file naming supports final audit and multiple languages", () => {
   assert.ok(!isFormalTestFile(".review-evidence/merged.test.js"));
   assert.ok(!isFormalTestFile("./.review-evidence/merged.test.js"));
   assert.ok(!isFormalTestFile("./tests/review/verifications/r1_f001_auth_adjacent.test.js"));
-  assert.ok(!isFormalTestFile("src/app.js"));
+  for (const source of ["src/app.js", "src/contest.js", "src/latest.ts", "src/protests.py"]) {
+    assert.ok(!isFormalTestFile(source), source);
+  }
 });
 
 test("validate rejects missing RED/GREEN evidence", () => {
@@ -2363,6 +2516,63 @@ test("re-entered final audit requires its own recorded result", () => {
   assert.equal(initialState.current_phase, "final_audit");
 });
 
+test("final audit reopens the same round for two repairs before adjacent batching", () => {
+  const project = makeProject();
+  setupTwoCleanRounds(project);
+  const audit = ".review-evidence/round-2/final-audit/attempt-1";
+  write(project, `${audit}/blind-scan.md`, "Checked both cases.\n");
+  testPolicyFixtures.writeAuditEvidence(project, audit);
+  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "2", "--auditor", "auditor"]);
+  run(project, ["advance", "--to", "adjudication"]);
+  const state = () => JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json")));
+  const reopened = state();
+  const cases = ["001", "002"].map((number) => {
+    const id = `R2-F${number}-FUNC`;
+    const evidence = `.review-evidence/round-2/${id}`;
+    write(project, `${evidence}/counterexample.md`, "Manual example\n");
+    write(project, `${evidence}/adjudication.md`, "**Status**: accepted\n");
+    write(project, `${evidence}/manual-steps.md`, "Exercise the example.\n");
+    write(project, `${evidence}/replay-review.md`, "**Status**: reproduced\n");
+    run(project, ["record-finding", "--id", id, "--role", "FUNC", "--original-id", `FA-${number}`,
+      "--severity", "P2", "--decision", "accepted", "--reproduced", "true", "--reproduction-status", "reproduced",
+      "--change-origin", "pre-existing", "--source", "final-audit", "--audit-attempt", "1"]);
+    return { id, evidence, number };
+  });
+  for (const { id, evidence, number } of cases) {
+    run(project, ["advance", "--to", "repair", "--finding", id]);
+    write(project, `${evidence}/implementation-result.md`, "Manual RED and GREEN checks\n");
+    run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--manual"]);
+    run(project, ["advance", "--to", "verification"]);
+    write(project, `${evidence}/verification-result.md`, "Manual verification\n**Final Verdict**: pass\n");
+    const paths = ["normal", "edge"].map((kind) => `tests/review/verifications/r2_f${number}_audit_adjacent_${kind}.test.js`);
+    for (const file of paths) write(project, file, "// adjacent fixture\n");
+    run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-test", paths[0], "--adjacent-test", paths[1]]);
+  }
+  assert.equal(reopened.rounds[1].status, "in_progress");
+  assert.equal(reopened.rounds[1].completed_at, null);
+  assert.equal(reopened.rounds_consumed, 1);
+  run(project, ["advance", "--to", "round_decision"]);
+  const closed = state();
+  assert.equal(closed.rounds_consumed, 2);
+  assert.equal(closed.rounds.length, 2);
+  assert.equal(closed.rounds[1].new_in_scope_p0p1p2, 0);
+  assert.equal(closed.final_audit_attempt, 1);
+  assert.match(String(run(project, ["advance", "--to", "report"], { expectFail: true }).stderr), /相邻测试/);
+  const plan = JSON.parse(run(project, ["adjacent-plan", "--scope", "round"]));
+  assert.equal(plan.test_paths.length, 4);
+  const log = ".review-evidence/round-2/reopened-adjacent.log";
+  write(project, log, `COMMAND=${plan.command}\nEXIT_CODE=0\n`);
+  run(project, ["record-adjacent-batch", "--status", "pass", "--command", plan.command, "--exit-status", "0",
+    "--tree-hash", testPolicy.gitTree(project, "HEAD"), "--tested-commit", testPolicyFixtures.git(project, ["rev-parse", "HEAD"]),
+    "--log", log, "--test-count", "4", "--failed-count", "0"]);
+  assert.match(state().next_action, /advance --to report/);
+  run(project, ["advance", "--to", "report"]);
+  const output = run(project, ["finalize", "--status", "incomplete"]);
+  assert.match(output, /accepted finding.*预算/);
+  assert.doesNotMatch(output, /缺少终审前全历史相邻测试批测/);
+  assert.equal(state().overall_status, "incomplete");
+});
+
 test("accepted final-audit finding can trigger a new round and re-audit", () => {
   const project = makeProject();
   init(project, 3);
@@ -2418,6 +2628,12 @@ test("accepted final-audit finding can trigger a new round and re-audit", () => 
   addRoundHandoffs(project, 3);
   run(project, ["advance", "--to", "adjudication"]);
   run(project, ["advance", "--to", "round_decision"]);
+  const { state } = JSON.parse(run(project, ["status", "--json"]));
+  assert.equal(state.rounds_consumed, 3);
+  assert.equal(state.can_trigger_new_round, false);
+  assert.match(state.next_action, /advance --to final_audit/);
+  const prematureReport = run(project, ["advance", "--to", "report"], { expectFail: true });
+  assert.match(String(prematureReport.stderr), /final_audit/);
   const missingReentryBatch = run(project, ["advance", "--to", "final_audit"], { expectFail: true });
   assert.match(String(missingReentryBatch.stderr), /全历史相邻测试/);
   run(project, ["advance", "--to", "final_audit"]);

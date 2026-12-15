@@ -6,7 +6,7 @@
 
 向每个需要运行测试的会话发送填好路径和项目命令的 `reviewctl run-logged --log "日志路径" --command "项目命令"`。质量检查加 `--quality`。这条规则也适用于探索性试跑和初次复现。遇到截断先读分配的日志或同次运行的报告，交接时附退出码、计数和日志路径。
 
-附上适用于任务的 baseline 命令、缓存环境及磁盘预算。实现和验证还需要 severity、高风险路径、focused/impacted/fast/full 与质量命令、基线结果、长测 ID 和原始尺度。使用项目依赖和隔离数据，命令若会改写持久数据或触发未授权外部操作，记录阻塞。仅回传结论、证据路径和缺口。盲扫只摘录允许的输入和通用规则，主代理保存会话身份，不给审计会话读取历史证据的入口。
+按[项目测试契约](evidence-structure.md#项目测试契约)把 `<root>` 和文件名换成实际值，示例只展示默认布局。附上对应的项目命令、缓存环境及磁盘预算。实现和验证还需要 severity、高风险路径、focused/impacted/fast/full 与质量命令、基线结果、长测 ID 和原始尺度。使用项目依赖和隔离数据，命令若会改写持久数据或触发未授权外部操作，记录阻塞。仅回传结论、证据路径和缺口。盲扫只摘录允许的输入和通用规则，主代理保存会话身份，不给审计会话读取历史证据的入口。
 
 ## 目录
 
@@ -34,11 +34,8 @@
 ## 文件组织与运行约定
 
 **临时测试文件**（写入项目测试目录，供后续阶段复用）：
-- 存放位置：`tests/review/candidates/`
-- 命名：`r{round}_{role-token}_{seq}{suffix}`；`role-token` 是 `sec/func/rel/api/perf/ux/ops/prod`，后缀按语言选择：`.test.js` / `.spec.ts`、`_test.py`、`_test.go`、`_spec.rb`、`Test.java`、`Test.cs`、`.rs`
-  - 示例：`tests/review/candidates/r1_sec_001.test.js`、`r1_perf_002_test.py`
-  - 使用项目测试格式，可以复用项目的测试环境、fixtures、辅助函数
-- **测试框架忽略此目录**：主代理已在 baseline 阶段确保项目测试配置忽略 `tests/review/`（或使用 ADVERSARIAL_REVIEW 开关）；若运行中发现临时测试会被日常测试收集，停止并报告阻塞，不要自行修改项目配置
+- 只写 `<root>/candidates/`。文件名用下发模板套用 `r{round}_{role-token}_{seq}`，角色用小写代码。例如 `test_r1_func_001.py`。
+- 使用项目测试格式和已有 fixture。若日常命令会收集临时用例，停止并报告阻塞，保留原配置。
 - 完整命令输出保存在：`.review-evidence/round-[N]/inbox/[role-slug]/[临时_id]/output.log`
 
 **证据文档**（仍在 .review-evidence/ 中）：
@@ -57,7 +54,7 @@
 
 不要查看其他角色的 findings，也不要把个人偏好作为缺陷。
 
-每条 finding 的 counterexample.md 按上方字段 schema 填写；完整 reproduction 测试写入 `tests/review/candidates/`，经确认无法自动化时的 manual-steps.md 放在 `.review-evidence/` inbox 目录。按以下固定 YAML 结构交接，保留所有字段；无内容使用 [] 或 none，不省略字段。没有发现时 findings 写 []；未覆盖的路径及原因写入 uncovered_paths；无法完成检查的部分写入 blockers。
+每条 finding 的 counterexample.md 按上方字段 schema 填写；完整 reproduction 测试写入 `<root>/candidates/`，经确认无法自动化时的 manual-steps.md 放在 `.review-evidence/` inbox 目录。按以下固定 YAML 结构交接，保留所有字段；无内容使用 [] 或 none，不省略字段。没有发现时 findings 写 []；未覆盖的路径及原因写入 uncovered_paths；无法完成检查的部分写入 blockers。
 不要在回复中粘贴 reproduction 源码或完整命令输出。回复中的命令仅给命令、退出状态和必要的短输出摘要，详细记录放在证据文件。将相同字段和值序列化为有效 JSON 写入 `handoff.json`。
 
 ~~~yaml
@@ -76,7 +73,7 @@ findings:
     confidence: "high | medium | low"
     evidence_dir: ".review-evidence/round-[N]/inbox/[role-slug]/[临时_id]/"
     counterexample_file: ".review-evidence/round-[N]/inbox/[role-slug]/[临时_id]/counterexample.md"
-    reproduction_file: "tests/review/candidates/r{round}_{role-token}_{seq}{suffix} | manual-steps.md | none"
+    reproduction_file: "<root>/candidates/[按模板生成的文件名] | manual-steps.md | none"
     reproduction_command: "<command | manual | not_run>"
     reproduction_exit_status: "<exit code | manual | not_run>"
     reproduction_status: "observed | not_observed | blocked | not_run"
@@ -224,7 +221,7 @@ notes: "<简短说明，例如与原始证据的一致性>"
   "schema_version": 1,
   "tested_commit": "<完整 commit SHA>",
   "tested_tree_hash": "<commit 对应 tree hash>",
-  "test_path": "<复现测试或 manual-steps.md>",
+  "test_path": "<该 finding 的 reproduce.* 或 manual-steps.md 相对项目根目录的路径>",
   "test_sha256": "<文件 SHA-256>",
   "command": "<实际命令>",
   "exit_status": 0
@@ -232,7 +229,7 @@ notes: "<简短说明，例如与原始证据的一致性>"
 ```
 ~~~
 
-无法自动化时填 `"command": "manual", "exit_status": null`，`test_path` 指向本 finding 的 `manual-steps.md`，写明实际观察。`tested_commit` / `tested_tree_hash` 标识复现时被测代码状态；`test_path` 指向保存的正式复现文件或 `manual-steps.md`，`test_sha256` 对该证据文件的实际内容计算。验证时须核对 commit/tree 与路径内文件哈希，后续工作区修改不能替代原证据文件。
+无法自动化时填 `"command": "manual", "exit_status": null`，`test_path` 指向本 finding 的 `manual-steps.md`，写明实际观察。`tested_commit` / `tested_tree_hash` 标识复现时被测代码状态；`test_path` 指向本 finding 持久保存的 `reproduce.*` 或 `manual-steps.md`，`test_sha256` 对该证据文件的实际内容计算。验证时须核对 commit/tree 与路径内文件哈希，后续工作区修改不能替代原证据文件。
 
 ---
 
@@ -436,7 +433,7 @@ blockers: []
 1. 按 changed files 和 baseline 高风险路径独立判断风险，影响不明按 high。核对修复前证据的 commit、tree 和测试文件 SHA-256。P0/P1、高风险或证据无法核对时，在修复前提交的独立 worktree 重放。隔离失败则报告阻塞并保留用户工作区。
 2. 在修复后的 HEAD 重放原始反例，检查断言是否覆盖 claim。手工 finding 独立执行 manual-steps.md，将观察结果写入 `## Manual` 或 `## 人工复测`。already_fixed 还要核对已提交的正式测试及历史修复提交。
 3. 按 SKILL.md §1 的表运行 impacted 或 full。progressive 普通 P2/P3 核对 GREEN fast 后运行 impacted。高风险、P0/P1、full-everywhere 由你独立运行 full。already_fixed 的 baseline ancestor 例外见 tdd-and-commit.md。实现阶段应通过的门禁失败或证据无效时，将问题交回主代理。
-4. 为相邻路径生成至少两个用例（正常和边界），写入 tests/review/verifications/r{round}_f{num}_{slug}_adjacent{suffix}，供轮末和终审前批测。无法生成时说明原因。
+4. 为相邻路径生成至少两个用例（正常和边界），写入 <root>/verifications/，将 r{round}_f{num}_{slug}_adjacent_{case} 套入下发模板，供轮末和终审前批测。无法生成时说明原因。
 5. 在 finding 目录写 verification-result.md，包含 Final Verdict、修复前后结果、风险判断及 Reviewctl Verification Evidence JSON；精确字段见 evidence-structure.md。impacted 须说明传递反向依赖闭包，独立 full 须填写 full_test_suite 和实际 tested_commit。单次 full 使用独立日志，以便轮末核对同一次运行。
 ~~~
 
@@ -483,7 +480,7 @@ blockers: []
 4. 任务较长时，在原会话按检查范围回报阶段进度、运行中命令和阻塞。完成后保存盲扫摘要，标明未覆盖路径和独立观察到的候选。主代理在盲扫交付后核对历史重复项。
 
 ## 文件组织
-- 临时测试文件：tests/review/candidates/r{round}_finalaudit_fa{n}{suffix}（如 r1_finalaudit_fa001.test.js 或 r1_finalaudit_fa-001.test.js）
+- 临时测试文件：<root>/candidates/ 下按模板命名的 r{round}_finalaudit_fa{n}（如 r1_finalaudit_fa001.test.js 或 r1_finalaudit_fa-001.test.js）
 - 证据文档：.review-evidence/round-[N]/final-audit/attempt-[K]/inbox/[临时_id]/counterexample.md
 - 完整命令输出：.review-evidence/round-[N]/final-audit/attempt-[K]/inbox/[临时_id]/output.log
 - 盲扫摘要：.review-evidence/round-[N]/final-audit/attempt-[K]/blind-scan.md
@@ -508,7 +505,7 @@ findings:
     confidence: "high | medium | low"
     evidence_dir: ".review-evidence/round-[N]/final-audit/attempt-[K]/inbox/FA-001/"
     counterexample_file: ".review-evidence/round-[N]/final-audit/attempt-[K]/inbox/FA-001/counterexample.md"
-    reproduction_file: "tests/review/candidates/r{round}_finalaudit_fa001{suffix} | manual-steps.md | none"
+    reproduction_file: "<root>/candidates/[按模板生成的终审文件名] | manual-steps.md | none"
     reproduction_command: "<command | manual | not_run>"
     reproduction_exit_status: "<exit code | manual | not_run>"
     reproduction_status: "observed | not_observed | blocked | not_run"
@@ -536,7 +533,7 @@ uncovered_paths: []
 2. 检查修复是否引入新问题或回归
 3. 检查测试覆盖是否充分
 4. 检查是否有遗留风险或边界情况未处理
-5. 独立运行一次完整测试套件，原始日志单独写入本 attempt 的 `output-full-suite.log`；运行适用的静态检查。提交前声明的代码质量命令必须在最终 HEAD 上运行并记录日志。Rust 至少执行 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings`，其它语言执行 baseline 中声明的 formatter/linter/type-check 命令。有长测时必须按提供的原始尺度运行，并在完整日志中记录 `RUNTIME_PROFILE=original`、`LONG_RUNNING_TESTS=<ID,...>`、`FULL_RUNTIME_SCALE=<baseline 原始尺度>`
+5. 独立运行一次完整测试套件，原始日志单独写入本 attempt 的 `output-full-suite.log`；运行适用的静态检查。提交前声明的代码质量命令必须在最终 HEAD 上运行并记录日志。有长测时必须按提供的原始尺度运行，并在完整日志中记录 `RUNTIME_PROFILE=original`、`LONG_RUNNING_TESTS=<ID,...>`、`FULL_RUNTIME_SCALE=<baseline 原始尺度>`
 
 ## 运行约定
 - 若需要隔离数据，放在：.review-evidence/round-[N]/_testdata/final-audit/attempt-[K]/

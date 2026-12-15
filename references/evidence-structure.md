@@ -93,69 +93,42 @@ tests/                                      # 项目测试目录
   - 若项目测试本身已支持临时数据（如 SQLite `:memory:`、Jest 隔离），不需要此目录
   - 清理前按阶段手册 §7.3 检查各项引用，待复查项保留其数据。
 
-**tests/review/ 临时测试目录**（评审流程专用，按引用清理）：
-- **candidates/**：评审代理写入，测试框架配置中忽略此目录，不会在日常测试中运行
-- **reproductions/**：adjudication accepted 后从 candidates/ 移动到这里
-  - 命名规则：`r{round}_f{num}_{slug}{suffix}`（如 `r1_f001_auth_bypass.test.js`）
-  - **在 TDD 阶段**：实现代理读取此文件，复制测试用例到项目正式测试文件（如 `tests/auth.test.js`）
-  - **保留不删除**：供 verification 阶段使用（验证代理基于此生成相邻测试）
-  - 测试框架配置中忽略此目录（或仅在 `ADVERSARIAL_REVIEW=true` 时运行）
-- **verifications/**：verification 阶段，验证代理写入相邻测试；每轮末尾执行本轮清单，每次终审前执行所有历史清单
-  - 命名规则：`r{round}_f{num}_{slug}_adjacent{suffix}`（如 `r1_f001_auth_bypass_adjacent.test.js`）
-  - 通过的相邻测试保留在此目录，仅由 baseline 中含 `{test_paths}` 的 Adjacent test command 执行，不进入常规 full suite，也不要求逐 finding 提交
-  - 若批测发现真实缺陷，先登记为正式 finding；修复回归测试按普通 TDD 流程加入正式测试文件并验证后，可用 `promote-adjacent-test` 显式登记替代关系。保留原临时测试、fixture 和哈希。全历史聚合按阶段手册 §5.3 核对当前替代关系
-  - **保留不删除**：供最终报告统计和审计
-  - 测试框架配置中忽略此目录（或仅在 `ADVERSARIAL_REVIEW=true` 时运行）
-- **整个 tests/review/ 目录在评审流程结束后删除**
+## 项目测试契约
 
-**测试框架配置示例**（跨语言）：
+主代理从 CI、工作区清单、测试发现配置和现有用例确定契约。在 baseline 的 `Test Scope / Regression Policy` 小节按行填写。先核对 runner 确实能收集预期用例，日常和 full 命令只收集正式套件。以下示例适用于按路径选择用例的项目。
 
-JavaScript (jest.config.js):
-```javascript
-const isReviewMode = process.env.ADVERSARIAL_REVIEW === 'true';
-module.exports = {
-  testMatch: ['**/tests/**/*.test.js'],
-  testPathIgnorePatterns: isReviewMode
-    ? ['/node_modules/']
-    : ['/node_modules/', '/tests/review/'],
-};
-```
+~~~text
+- Review test root: tools/.review-tests
+- Test file patterns: default, {name}IT.java, {name}.check.mjs
+- Adjacent test command: node tools/run-adjacent.js {test_paths}
+- Adjacent selector flag:
+~~~
 
-Python (pytest.ini):
-```ini
-[pytest]
-testpaths = tests
-addopts = --ignore=tests/review  # 默认跳过 review/
-# 评审模式需要覆盖 addopts：
-# pytest -o addopts= tests/review/reproductions/r1_f001_auth_test.py
-```
+- `Review test root` 默认为 `tests/review`。在项目内选空的专用相对目录，以 `/` 分隔，限字母、数字、点、下划线和连字符。不得经过链接、使用 Git 或证据目录，或包含已跟踪文件。下文用 `<root>` 表示实际值。配置后保持稳定，向每位代理下发具体路径。
+- `Test file patterns` 按逗号分隔，匹配文件名，适用于临时和正式测试。自定义模板带一个 `{name}` 和明确扩展名，大小写按原样匹配，不写路径、正则或通配符。默认项 `default` 识别 `test_*`、`spec_*`、`*.test`、`*.spec`、`*_test`、`*_spec`、`*Test`、`*Tests` 加扩展名，以及 `*.rs`。省略 `default` 可限定项目自己的规则。正式测试沿用项目目录与命名，如 `tests/test_login.py`、`pkg/login_test.go`、`LoginTests.cs`、`LoginIT.java`。
+- 源码内联测试可用仅含扩展名的模板，如 `{name}.zig`。默认支持 `.rs`。声明同一文件用于实现和测试时，主代理核对 diff 同时包含实现变化和回归断言，并确认测试被实际收集。
+- `Adjacent test command` 使用唯一且位于末尾的 `{test_paths}` 或 `{test_stems}`。前者传递完整相对路径。后者使用去掉最后一个扩展名的文件名，例如 `x.test.js` → `x.test`。选择器必须唯一且精确。可在 `Adjacent selector flag` 填单个可重复的选项，CLI 会为每项分别添加，默认留空。
 
-Go (使用 build tags):
-```go
-//go:build adversarial_review
-// +build adversarial_review
+| runner 的选择方式 | 命令模板 | selector flag |
+|---|---|---|
+| 文件路径 | `python -m pytest {test_paths}` 或 `node --test {test_paths}` | 留空 |
+| 已注册目标名与文件名一一对应 | `cargo test --features adversarial-review {test_stems}` | `--test` |
+| 类名可唯一定位测试，支持逐项指定 | `./gradlew test {test_stems}` | `--tests` |
+| 同包编译、需全限定名、复合过滤或混合仓库 | `node tools/run-adjacent.js {test_paths}` 等项目入口 | 留空 |
 
-// 在 tests/review/ 下的每个测试文件顶部添加 build tag（注意空行）。
-// 日常测试不会运行，评审时用 go test -tags adversarial_review ./...
-```
+以上都要按项目核实。例如 Cargo 需要实际注册目标，Gradle 需能定位对应类。对需要与源码同包的 Go 测试等，在隔离环境内按路径映射、编译和运行。项目入口须覆盖且只执行传入清单，漏项、歧义、零用例或任一失败都返回非零。使用已有脚本或隔离的临时入口，避免给日常配置遗留临时引用。没有可靠选择方式时记录阻塞或按验证阶段说明无法生成相邻用例的理由。
 
-Rust (Cargo.toml + 测试文件):
-```toml
-[features]
-adversarial-review = []
+### 临时文件
 
-# tests/review/ 是嵌套目录，Cargo 不会自动发现；需显式注册测试目标或使用统一 harness。
-# 示例：每个候选文件一个目标（或用一个 harness 引入 candidates/ 下的模块）
-[[test]]
-name = "r1_sec_001"
-path = "tests/review/candidates/r1_sec_001.rs"
-required-features = ["adversarial-review"]
-```
-```rust
-#![cfg(feature = "adversarial-review")]
-// 放在 tests/review/ 下每个测试文件的顶部。
-```
-评审模式运行单个目标：`cargo test --features adversarial-review --test r1_sec_001`。
+每个临时测试文件位于对应子目录的第一层。缓存子目录（如 `__pycache__`）不参与登记，编译输出另放隔离目录。将表中的 ID 填入所选模板的 `{name}`。角色用小写代码，如 `func`，inbox 目录用 `new-inbox` 返回的完整路径。相邻测试沿用原 finding 的轮次和三位编号，按实际验证轮次批测。
+
+| 目录 | ID | 示例 |
+|---|---|---|
+| `<root>/candidates/` | `r{round}_{role}_{seq}` 或 `r{round}_finalaudit_fa{seq}` | `test_r1_func_001.py`、`r2_finalaudit_fa001.test.js` |
+| `<root>/reproductions/` | `r{round}_f{num}_{slug}` | `test_r1_f001_login.py` |
+| `<root>/verifications/` | `r{round}_f{num}_{slug}_adjacent_{case}` | `r1_f001_login_adjacent_edgeIT.java` |
+
+用简短字母、数字、下划线或连字符描述 slug 和 case。先保存标准目录内的 `reproduce.*`，再迁移 accepted 的可执行副本。实现时把回归用例合入正式套件。相邻测试保留至终审，发现问题按阶段手册 §5.3 处理。清理按 §7.3 逐项核对归属与引用。
 
 ## 实跑日志
 
@@ -167,33 +140,9 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 将实际项目命令作为一个完整参数传给 `--command`，使用门禁声明的原命令（相邻批测取 `adjacent-plan` 的展开值）。项目命令须在前台完成测试，输出 UTF-8 并传递失败状态。Windows 默认使用 cmd，POSIX 默认使用 `/bin/sh`。若原命令依赖特定 shell 的语法，用 `--shell pwsh` 或 `--shell bash` 指定解释器，保持 `--command` 原文。从其他目录调用时用 `--project DIR` 指定测试工作目录。质量检查加 `--quality`，乐观候选加 `--candidate` 以记录该 worktree 的 HEAD tree 和本次候选分支 `CANDIDATE_REF`。长测 runtime 标记由实际测试环境输出。
 
-运行器先独占创建日志，写入 `COMMAND=`（质量检查为 `QUALITY_COMMAND=`），从启动起将 stdout 和 stderr 直接写入文件。取得退出码后在末行写 `EXIT_CODE=` 并返回相同状态。报告引用这次日志。命令和退出码标记各占一行、各出现一次。
+运行器先独占创建日志，写入 `COMMAND=`（质量检查为 `QUALITY_COMMAND=`），从启动起将 stdout 和 stderr 直接写入文件。用本次随机 ID 标出 `REVIEWCTL_BEGIN=`，子进程结束后写 `EXIT_CODE=` 和同一 ID 的 `REVIEWCTL_END=`，返回真实退出码。只认运行器头尾，子进程打印的同名行保留为普通输出。报告引用原始文件，不能拼接或补写。
 
 终端只显示日志路径和退出状态。会话仍在运行时续等原会话。完成后按需在日志中搜索 reporter 的汇总、失败用例及上下文，或读取同次运行生成的 JUnit 等报告。缺少计数时记录证据缺口，避免从退出码猜测。若日志缺少结束标记，先确认原进程和报告状态。终端显示不全时直接读文件。确需重跑时保留旧日志并分配新路径，门禁要求固定文件名时先归档旧文件。
-
-**测试文件命名**：
-- **角色 token**（用于文件名）与 **role-slug**（用于目录）是两个不同概念：
-  - 角色 code：`SEC / FUNC / REL / API / PERF / UX / OPS / PROD`
-  - 文件名 token：`sec / func / rel / api / perf / ux / ops / prod`（终审额外使用 `finalaudit`）
-  - 目录 slug：`security / functionality / reliability / api / performance / accessibility / operations / product`
-- **评审阶段（candidates/）**：`r{round}_{role-token}_{seq}{suffix}`（如 `r1_sec_001.test.js`、`r1_perf_001_test.py`）
-- **adjudication accepted（reproductions/）**：`r{round}_f{num}_{slug}{suffix}`（如 `r1_f001_auth_bypass.test.js`）
-  - **slug 生成规则**：从 finding 的 claim 中提取 2-4 个关键词（小写、下划线分隔、最多 20 字符）：
-    - claim: "已登录用户可读取其无权访问的项目详情" → slug: `auth_bypass` 或 `unauth_access`
-    - claim: "删除操作无确认提示" → slug: `delete_no_confirm`
-  - 主代理在分配标准 ID 时同时生成 slug，记录在 finding 的 adjudication.md 中
-- **verification 阶段（verifications/）**：`r{round}_f{num}_{slug}_adjacent{suffix}`（如 `r1_f001_auth_bypass_adjacent.test.js`）
-- 按项目语言选择 **测试后缀**（前缀不变）：
-  | 语言 | 后缀 | 示例 |
-  |------|------|------|
-  | JavaScript/TypeScript | `.test.js` / `.spec.ts` | `r1_sec_001.test.js` |
-  | Python | `_test.py` | `r1_sec_001_test.py` |
-  | Go | `_test.go` | `r1_sec_001_test.go` |
-  | Java | `Test.java` | `r1_sec_001Test.java` |
-  | C# | `Test.cs` | `r1_sec_001Test.cs` |
-  | Ruby | `_spec.rb` | `r1_sec_001_spec.rb` |
-  | Rust | `.rs` | `r1_sec_001.rs` |
-- 终审候选测试：`r{round}_finalaudit_fa{n}{suffix}`（如 `r1_finalaudit_fa001.test.js` 或 `r1_finalaudit_fa-001.test.js`）。
 
 每个常规角色的临时 ID 使用自己的代码前缀，例如 `security/SEC-001`、`functionality/FUNC-001`。同一编号可在不同角色或不同常规轮次使用。
 
@@ -290,15 +239,18 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 - Long-running test inventory: [none 或稳定测试 ID 的逗号分隔清单；所有 tier 必填]
 - Full runtime scale: [长测的原始时间间隔、数据量、运行时长和关键资源条件；无长测填 not_applicable]
 - Time/volume scaling evidence: [缩放配置、fixture、虚拟时钟或命令证据路径；无缩放填 not_applicable]
-- Code quality command: [formatter/linter/type-check 命令；Rust 默认 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings`；无适用工具写 not_applicable: 原因]
+- Code quality command: [项目 formatter/linter/type-check 命令，无适用工具写 not_applicable: 原因]
 - Code quality policy: [每个 repair 提交前必须运行；记录适用范围和例外]
 - Baseline code quality result: [pass | not_applicable]
 - Baseline code quality log: [日志路径；not_applicable 时可填 not_applicable]
 - Optimistic repair policy: off
 - Optimistic max active worktrees: 1
 - Optimistic eligible severities: P2,P3
-- Full test command: [项目/workspace 全量；Rust 包含 doctest]
-- Adjacent test command: [显式接收完整文件列表的命令，如 node --test {test_paths}]
+- Full test command: [项目完整测试，含 CI 要求的所有子项目和测试类型]
+- Review test root: tests/review
+- Test file patterns: default
+- Adjacent test command: [按清单执行，如 node --test {test_paths}]
+- Adjacent selector flag:
 - High-risk paths: [构建/依赖清单、公共 API、认证、数据迁移、并发、feature flag 等]
 - Verification default: [impacted；P0/P1/高风险/full-everywhere 重新运行 full]
 - Notes: [小项目可直接全量，不必分级]
@@ -329,7 +281,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 `progressive` 的 fast command 必须与 full command 不同，并声明 `Fast test profile`。该命令只供普通风险 P2/P3 finding 的逐项 GREEN 使用；P0/P1、高风险与 `already_fixed` 不适用。fast 可以缩放时间或数据量，但不能删除关键断言、修改生产默认值或把缩短命令作为 full 证据。缩放时必须记录 `retained_contracts` 与 `uncovered_semantics`：优先使用虚拟时钟验证定时逻辑；加速真实时间不能证明未受调度竞争影响；tmpfs 只能代表文件 API 行为，不能证明真实磁盘的持久性、崩溃或介质故障语义。轮末 full 仍使用 Full test command，不得排除慢速 I/O/稳定性测试。
 
-代码质量命令独立于测试范围分级，所有 tier 的每个修复提交都必须运行。Rust 至少执行 formatter 和 Clippy；其它语言执行仓库已有的 formatter、linter、type checker 或等价静态检查。质量检查不能因为 progressive 使用 fast 而跳过，也不能用只检查单个文件的命令替代 baseline 声明的范围，除非 baseline 明确记录了该范围。没有适用工具时才使用 `not_applicable: 原因`。
+代码质量命令独立于测试范围分级，所有 tier 的每个修复提交都必须运行。执行仓库已有的 formatter、linter、type checker 或等价静态检查。质量检查不能因为 progressive 使用 fast 而跳过，也不能用只检查单个文件的命令替代 baseline 声明的范围，除非 baseline 明确记录了该范围。没有适用工具时才使用 `not_applicable: 原因`。
 
 ## Machine-validated test evidence
 

@@ -19,20 +19,16 @@
    - `focused`：反例、相邻测试或单个模块/测试目标的命令
    - `impacted`：改动所在 package/crate、传递反向依赖及相关测试目标的命令
    - `fast`：仅 progressive 模式必填的快速回归命令；应覆盖微型数据集和高频逻辑测试，不能删减为无测试的成功命令。允许使用 `reduced-data`、`accelerated-time`、`virtual-clock`、`tmpfs` 或 `mixed` profile；必须保留关键断言，并说明保留契约、未覆盖语义和对应 full 兜底。虚拟时钟适合定时逻辑；加速真实时间不覆盖调度竞争；tmpfs 不覆盖真实磁盘持久性、崩溃和介质故障
-   - `full`：项目/workspace 的完整测试套件命令（Rust 需包含 doctest；`cargo test <filter>` 仍会编译当前 package/workspace 默认成员的全部测试目标，缩小编译范围要用 `-p`、`--lib`、`--test` 或 `cargo nextest`）
-   - `Adjacent test command`：独立的相邻测试命令模板，以唯一的 `{test_paths}` 结尾，如 `node --test {test_paths}`。不得额外扫描目录或吞掉失败；不支持文件参数的框架使用只执行给定路径的项目适配脚本。正常 full 排除 `tests/review/verifications/`。
+   - `full` 覆盖项目 CI 的完整矩阵，含适用的单元、集成、文档测试和各子项目。
+   - 按[项目测试契约](evidence-structure.md#项目测试契约)填写临时根目录（下文 `<root>`）、文件名模板和相邻命令。根据项目测试发现配置选择路径、目标名或项目脚本，核对能逐一执行指定用例。
    - tiering mode（`default`、`full-everywhere` 或 `progressive`）、高风险路径清单、full 单次耗时、full suite composition、feature matrix 和 baseline full result。所有 tier 都须登记稳定的长测 ID 清单及 Full runtime scale；无长测填写 `none` / `not_applicable`。progressive 还需记录 Fast test command、Fast test profile、快速测试清单/耗时、长时测试策略、profile 的保留/缺失语义和时间/数据缩放证据
-   - 在基线 full 之前确认项目命令只收集正式套件，排除 `tests/review/` 及 `.review-evidence/` 中的临时测试。优先使用现有的正式测试入口或命令参数，保留全部正式测试。把隔离方式和临时配置的恢复方式写入 baseline；无法确保时记录阻塞。
+   - 在基线 full 之前确认项目命令只收集正式套件，排除 `<root>/` 及 `.review-evidence/` 中的临时测试。优先使用现有的正式测试入口或命令参数，保留全部正式测试。把隔离方式和临时配置的恢复方式写入 baseline；无法确保时记录阻塞。
    - 长测清单和原始尺度要在基线 full 开始前确定，并让测试 runner 将对应 runtime 标记写入原始日志；运行后再把同一记录填入 baseline，避免事后补写运行信息
-   - 代码质量门禁：记录 `Code quality command`、`Code quality policy`、`Baseline code quality result` 和日志。Rust 默认包含 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings`；其它语言填写仓库已有的 formatter/linter/type-check 命令。无适用工具时写 `not_applicable: 原因`，不得把未运行写成 pass
+   - 代码质量门禁：记录 `Code quality command`、`Code quality policy`、`Baseline code quality result` 和日志。采用仓库 CI 要求的 formatter、linter、类型检查或等效检查。无适用工具时写 `not_applicable: 原因`，不得把未运行写成 pass
    写入 `baseline.md` 的 "Test Scope / Regression Policy"。
 5. **按实测决定是否编译预热**：只有全量测试/构建耗时明显（例如单次超过 2-3 分钟）或会生成大量临时测试的项目才做；短编译项目沿用现有命令，不要额外引入缓存层。
    - 先确定磁盘预算：记录可用空间和缓存上限，云端环境尤其要留足余量；缓存目录放在仓库外，不要放进 `.review-evidence/`，也不要提交。
-   - Rust：可设置共享的 `CARGO_TARGET_DIR`，先运行 `cargo test --tests --no-run`（或 `cargo nextest run --no-run`）预编译测试目标；类型检查用 `cargo check --tests`，聚焦测试用 `cargo test --test <target> <filter>` 或 `cargo nextest run <filter>`；保持 `CARGO_INCREMENTAL=1`。
-   - 缓存策略：同一轮内复用缓存，不要为每个 finding 新建 target；当缓存超过预算或磁盘紧张时，在轮次边界集中清理（删除共享 target 或 `cargo clean`），下一轮再预热。不要每个 finding 都清理重建，也不要无上限保留。
-   - Rust 的 `tests/review/` 是嵌套目录，Cargo 不会自动发现；baseline 要确认测试如何被注册（显式 `[[test]]` 目标或统一 harness），并记录结束时如何还原，否则候选测试不会被编译或运行。
-   - 可选：项目已有 `sccache`/构建缓存配置时沿用，不要覆盖；没有且实测收益明显时再考虑安装。
-   - 其他长编译栈：仅在实测确实拖慢流程时启用依赖预编译/缓存，并设置同样的磁盘预算和轮次边界清理策略；短编译栈不要过度优化。
+   - 沿用项目的增量编译或依赖缓存。相同环境的任务可复用兼容缓存，并行 worktree 要隔离可变输出。仅在超预算时于轮次边界清理本次专用缓存，保留用户已有缓存。
    - 把预热命令、缓存路径、环境变量、磁盘预算、清理时机和单次测试耗时写入 `baseline.md` 的 "Build Cache / Compile Prewarm"；无法安全预热时记录耗时和阻塞，不要跳过。
 6. 希望减少 full 次数且已有可信 fast 套件时选 `progressive`。将本次 full 的实际运行记录同时保存为 `.review-evidence/baseline-full.json`（结构见 `evidence-structure.md` 的“轮末 progressive full gate”）。进入 review 时会核对原始日志、计数和 HEAD 并登记摘要，供后续轮末引用。
 
@@ -55,7 +51,7 @@
 - 每轮至少 3 个不同角色，最多 6 个；角色表见 `SKILL.md`。
 - 默认串行；用 `reviewctl new-inbox --round N --role SEC --temp-id SEC-001` 创建独立 inbox 和 `meta.json`。把命令返回的目录原样发给代理，交接文件放在该目录内。临时 ID 只需在角色目录内唯一。
 - 评审代理只写指定 inbox、候选临时测试及隔离数据，保留源代码、正式测试和配置，不得安装依赖或提交；不得查看其他角色的 findings，也不要把个人偏好当缺陷。
-- 临时测试写入 `tests/review/candidates/`，文件名使用角色 code 和语言对应的测试后缀：JS/TS `r{round}_{role-token}_{seq}.test.js|.spec.ts`，Python/Go/Ruby `..._test.py|_test.go|_spec.rb`，Java/C# `...Test.java|Test.cs`，Rust `....rs`；完整规则见 `evidence-structure.md`。若发现临时测试会被日常测试收集，停止并报告阻塞，不要自行修改项目配置。
+- 临时测试写入 `<root>/candidates/`，使用约定的文件名模板与角色代码。若发现临时测试会被日常测试收集，停止并报告阻塞，不要自行修改项目配置。
 - 从项目根目录运行，使用项目自身的测试框架和依赖；需要隔离数据时放在 `.review-evidence/round-[N]/_testdata/[role-slug]/`。
 - 首次复现用 `run-logged` 写入分配的 inbox 中的 `output.log`。
 - 每个已建 inbox 都要交付有效的 `handoff.json`。零发现也使用该角色预建的 `CODE-001` 和 `findings: []`。有更多候选时，主代理在 `review` 阶段按需为同一角色创建 `CODE-002` 等 inbox，并把路径交给该会话。
@@ -75,7 +71,7 @@
 
 1. 把纯偏好、措辞建议、明确不在 MVP 范围内的功能请求筛到 `screening-log.md`，写明依据；同时在 `round-[N]/screening.json` 记录 original_id、disposition 和 reason（格式见 `evidence-structure.md`）。不分配标准 ID，不进入覆盖率分母，也无需运行反例。
 2. 对其余候选去重；重复项指向 canonical ID，保留原始 inbox。跨角色重复必须在 screening.json 中记录 duplicate 和 canonical_id；同角色多 original-id 映射到同一标准 finding 时自动计算重复数。
-3. 进入生命周期的候选分配标准 ID（`R[N]-F[XXX]-[CAT]`），把 inbox 的内容平铺复制到 `.review-evidence/round-[N]/[标准 ID]/`（保留原始 inbox；不要把 `inbox/[...]/[临时 ID]/` 整个目录嵌套进去），并把候选复现文件复制为 `reproduce.*`；`tests/review/` 中的原文件保留运行用。独立审查及裁决完成后，再用 `reviewctl record-finding` 登记结论。
+3. 进入生命周期的候选分配标准 ID（`R[N]-F[XXX]-[CAT]`），把 inbox 的内容平铺复制到 `.review-evidence/round-[N]/[标准 ID]/`（保留原始 inbox；不要把 `inbox/[...]/[临时 ID]/` 整个目录嵌套进去），并把候选复现文件复制为 `reproduce.*`；`<root>/` 中的原文件保留运行用。独立审查及裁决完成后，再用 `reviewctl record-finding` 登记结论。
 4. 标准 ID 一旦分配，永久计入覆盖率分母，即使后来 rejected 或 deferred。
 5. 关闭本轮前核对所有候选的去向。单纯的背景观察可以在 `screening-log.md` 另写一行 `- Awareness: R2 观察内容及依据`，无需分配 ID。已有候选必须正常筛查，契约缺陷仍走裁决流程。脚本会在进入 round_decision 以及已完成轮次的 validate/finalize 时拒绝遗漏候选、无来源的标准 finding、矛盾的筛查映射或不符的计数。
 
@@ -180,7 +176,7 @@ reviewctl record-deferred-review --id R1-F003-FUNC --action reject --reason "独
 ```
 
 - 同步更新原 finding 的 `adjudication.md`：`include` 改为 `accepted`，`reject` 改为 `rejected`，`continue` 保持 `deferred`；`reject` 还必须在 `replay-review.md` 记录新的反证和唯一的 `**Status**: not-reproduced`。纳入 P0/P1 仍需挑战结论或明确授权。
-- `include` 后需要正式复现测试才能进入 repair。先检查 `tests/review/reproductions/` 是否已有 `r{轮次}_f{编号}_*`；上一轮 accepted 的测试会保留，存在就直接复用，不要重新生成。仅当该文件确实不存在时，才从 finding 目录的 `reproduce.*` 恢复为 `tests/review/reproductions/r{轮次}_f{编号}_{slug}{后缀}`，或提供 `manual-steps.md`。不要清空 `tests/review/` 中其他 finding 的测试。
+- `include` 后需要正式复现测试才能进入 repair。先检查 `<root>/reproductions/` 是否已有模板内 ID 为 `r{轮次}_f{编号}_*` 的复现文件；上一轮 accepted 的测试会保留，存在就直接复用，不要重新生成。仅当该文件确实不存在时，才从 finding 目录的 `reproduce.*` 恢复为 `<root>/reproductions/` 下的项目模板文件，或提供 `manual-steps.md`。不要清空 `<root>/` 中其他 finding 的测试。
 - 脚本在离开 adjudication 前检查：所有更早轮次的 deferred 必须有 `deferred_review_round = current_round`、合法 action 和理由；否则 `advance --to repair` / `--to round_decision` 会拒绝。
 - 本轮新产生的 deferred 不要求本轮复核，从下一轮 adjudication 开始检查。
 
@@ -208,8 +204,8 @@ reviewctl record-deferred-review --id R1-F003-FUNC --action reject --reason "独
 
 所有 decision 确定后，主代理批量处理：
 
-- accepted：按 `r{round}_f{num}_{slug}` 重命名并移到 `tests/review/reproductions/`，保留语言对应的测试后缀（`.test.js`、`_test.py`、`_test.go`、`_spec.rb`、`Test.java`、`Test.cs`、`.rs` 等）。
-- rejected / needs-evidence / deferred 保存持久反例后，删除本次临时测试，同步撤销本次添加的 `[[test]]`、feature、测试入口及 harness 引用。优先在隔离环境运行候选，避免影响正式套件。保留用户配置、正式回归测试和人工步骤。不得摘掉正式测试来取得绿色结果。
+- accepted 用项目模板包装 `r{round}_f{num}_{slug}`，移入 `<root>/reproductions/`。若类名或测试注册依赖文件名，更新隔离入口，保留可重放的原始证据。
+- rejected / needs-evidence / deferred 保存持久反例后，删除本次临时测试，同步撤销本次添加的测试注册、运行开关和 harness 引用。优先在隔离环境运行候选，避免影响正式套件。保留用户配置、正式回归测试和人工步骤。不得摘掉正式测试来取得绿色结果。
 - 候选前提或断言有误时先修正并重放。无法证明 claim 时按 §2.3 处理，单凭 RED 不能判 deferred。
 
 移动或删除前，必须把自动化反例保存为标准 finding 目录中的 `reproduce.*`；筛除项则保存在原 inbox 的 `reproduce.*`。保留原始 handoff 及其候选路径作为来源记录，不把 `reproduction_file` 改成正式复现测试名。校验器在临时路径不存在时检查该轮候选对应的持久反例；原文件及持久副本均丢失仍会失败。
@@ -245,7 +241,7 @@ reviewctl optimistic-promote --id ID
 
 - 实现代理只处理当前 finding；RED 必须先确认，测试必须合并到项目正式测试文件。确实无法自动化时使用 `--manual`，并在 `implementation-result.md` / `verification-result.md` 记录人工复测。
 - 按 `SKILL.md` §1 的门禁表和 `tdd-and-commit.md` 记录 GREEN、质量检查及修复 tree。快速套件缩放长测时记录实际 profile、保留的断言和未覆盖的语义。
-- 进入 repair 时脚本将 HEAD 和逐文件暂存差异记录在 `repair_baseline_index`；提交只包含当前 finding 的源代码、正式测试和必要配置；不包含 `.review-evidence/` 或 `tests/review/` 临时文件。
+- 进入 repair 时脚本将 HEAD 和逐文件暂存差异记录在 `repair_baseline_index`；提交只包含当前 finding 的源代码、正式测试和必要配置；不包含 `.review-evidence/` 或 `<root>/` 临时文件。
 - 提交前运行 `reviewctl guard-commit --finding [ID] --test [PATH]`，纯手工修复用 `--manual` 替换测试路径参数；脚本会拒绝证据目录、临时测试目录，以及在进入 repair 前就已暂存的用户改动。
 | 实现代理交付 | 主代理在 `repair` 中登记及转移 |
 |---|---|
@@ -261,7 +257,7 @@ reviewctl optimistic-promote --id ID
 
 - 状态机一次只有一个 `active_finding`，因此一个验证代理一次验证一个 finding；不同 finding 的验证串行进行。
 - 使用 `agent-prompts.md` 的验证代理模板，并按其 YAML 结构回收摘要；`verification-result.md` 还必须包含 `Reviewctl Verification Evidence` JSON 区块，字段见 `evidence-structure.md`。提供原始 counterexample、reproduction、修复 commit 和 changed files、当前 HEAD、正式测试路径和运行入口、baseline 的 “Test Scope / Regression Policy” 摘要、finding severity；`risk_assessment` 由验证代理根据 changed files 独立判断。
-- 验证代理写 `verification-result.md`；主代理用 `reviewctl record-verification --id [ID] --status pass|fail|inconclusive` 写入状态（代理输出的 `blocked` 按 `inconclusive` 记录）。pass 时必须提供至少 2 个 `--adjacent-test`，或用 `--adjacent-reason` 说明无法生成的理由；相邻测试只放在 `tests/review/verifications/`，不合并正式测试，也不进入常规 full。`Reviewctl Verification Evidence` JSON 必须记录 regression scope/命令/退出状态/tree hash/tested commit/测试计数/日志、风险评估、实现阶段 full 状态；验证阶段重跑 full 时还要记录完整 `full_test_suite`。`reviewctl` 会校验结构化字段、baseline 命令和计数、tree hash 与日志退出标记，但不会自行运行测试，也无法独立证明日志确由所写命令产生或风险分类准确；主代理仍须对照原始日志、HEAD 和 changed files 复核这些事实。
+- 验证代理写 `verification-result.md`；主代理用 `reviewctl record-verification --id [ID] --status pass|fail|inconclusive` 写入状态（代理输出的 `blocked` 按 `inconclusive` 记录）。pass 时必须提供至少 2 个 `--adjacent-test`，或用 `--adjacent-reason` 说明无法生成的理由；相邻测试只放在 `<root>/verifications/`，不合并正式测试，也不进入常规 full。`Reviewctl Verification Evidence` JSON 必须记录 regression scope/命令/退出状态/tree hash/tested commit/测试计数/日志、风险评估、实现阶段 full 状态；验证阶段重跑 full 时还要记录完整 `full_test_suite`。`reviewctl` 会校验结构化字段、baseline 命令和计数、tree hash 与日志退出标记，但不会自行运行测试，也无法独立证明日志确由所写命令产生或风险分类准确；主代理仍须对照原始日志、HEAD 和 changed files 复核这些事实。
 - 独立检查 RED 和被修复的行为。P0/P1、高风险或复现 commit/tree/测试哈希无法核对时，在修复前 commit 的独立 worktree 重放。随后在修复后的 HEAD 运行反例和表中规定的回归。progressive 普通 P2/P3 有合规的 GREEN fast 时，验证代理运行 impacted。所需 GREEN 门禁失败或证据无效时交回修复或登记阻塞。相邻测试由主代理按 §5.3 批测。
 - 相邻测试的轮末登记、终审前聚合、失败恢复和正式测试替代按 §5.3 执行。
 - 验证代理不得强制清理或以任何方式覆盖用户改动；兜底流程必须记录原 HEAD 并验证恢复结果。
@@ -287,14 +283,14 @@ reviewctl optimistic-promote --id ID
 
 1. 确认本轮所有 accepted findings 已终结。
 2. `reviewctl advance` 在进入 `round_decision` 时自动设置 `rounds_consumed = current_round` 并重算 `can_trigger_new_round`。
-3. `progressive` 要求每轮有当前 HEAD 的 full 证据。若运行时、依赖、环境变量、外部服务或数据、长测资源条件均与原运行相同，且没有新失败、flaky 或要求现场重跑的验证目标，先用 `reviewctl record-round-regression --reuse`。它只引用最近登记的成功 full（结构化基线、验证代理的 full、或实跑的轮末 full），复核 HEAD、产品工作区、baseline、证据与日志哈希。Git 之外的输入由主代理核实。条件不明、命令拒绝或没有记录时，在干净的当前 HEAD 实跑一次 full，并用 `record-round-regression --status pass|fail --evidence FILE` 登记新的原始证据。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞进入 adjudication。
-4. 检查进入最终审计的条件：
+3. `progressive` 要求每轮有当前 HEAD 的 full 证据。当前轮已登记有效 pass 时直接核对相邻计划。若运行时、依赖、环境变量、外部服务或数据、长测资源条件均与原运行相同，且没有新失败、flaky 或要求现场重跑的验证目标，先用 `reviewctl record-round-regression --reuse`。它只引用最近登记的成功 full（结构化基线、验证代理的 full、或实跑的轮末 full），复核 HEAD、产品工作区、baseline、证据与日志哈希。Git 之外的输入由主代理核实。条件不明、命令拒绝或没有记录时，在干净的当前 HEAD 实跑一次 full，并用 `record-round-regression --status pass|fail --evidence FILE` 登记，每次实跑分配独立日志和 JSON，保留历次尝试。无法运行用 `--status inconclusive --reason TEXT`。失败或阻塞进入 adjudication。
+4. 按 §5.3 完成本轮相邻批测，再检查进入最终审计的条件。
    - 提前收敛：至少完成两轮且最近连续 `clean_rounds` 轮（默认 2）未新增范围内 P0/P1/P2。达到条件优先终审，`max_rounds` 是上限。
    - 达到上限：完成 `max_rounds` 轮。
 5. 分支：
    - 不满足且 `can_trigger_new_round = true`：`reviewctl advance --to review`。
    - 满足：若 `reviewctl adjacent-plan --scope all` 有路径，运行其输出命令并保存日志，再执行 `reviewctl record-final-adjacent-batch --attempt K ...`。全历史测试通过且证据验证后，执行 `reviewctl advance --to final_audit`。每次重入终审都按新的 HEAD 和 attempt 重跑；最多 3 次。
-   - 本次终审新报告的候选全部裁决且无 accepted 时，按 §6.3 进入 `report` 并核对收敛门禁。若有新 accepted 且仍有常规轮及审计 attempt 预算，须开新常规轮再终审。若有新 accepted 但已达到 `max_rounds` 或审计尝试已达 3 次：`reviewctl advance --to report`，再 `finalize --status incomplete`。
+   - 本次终审新报告的候选全部裁决且无 accepted 时，按 §6.3 进入 `report` 并核对收敛门禁。若有新 accepted 且仍有常规轮及审计 attempt 预算，须开新常规轮再终审。若有新 accepted 但没有补评预算或审计尝试已达 3 次：`reviewctl advance --to report`，再 `finalize --status incomplete`。
 6. finding 的未解决验证阻塞（inconclusive，不含 blocked_by_user_changes）不阻止最终审计执行，但使最终结论只能为 INCOMPLETE；终审前聚合批测仍必须通过。运行 `reviewctl validate` 检查。
 
 提前收敛判定口径：被筛除或去重的候选、最终 rejected 的 finding 不算；P3 不算。
@@ -303,7 +299,7 @@ reviewctl optimistic-promote --id ID
 
 `--log` 指向 `.review-evidence/` 内本次 `run-logged` 的独立原始日志。CLI 自动计算日志哈希、写入 `adjacent-batch.md` 并登记状态。不要手写报告、把报告用作日志或手改哈希。
 
-`adjacent-plan` 只输出清单和命令，`record-*` 只登记证据，不执行测试。主代理运行输出的精确命令，核对框架实际执行的文件与用例、没有跳过或漏跑，再登记真实计数。路径使用 `tests/review/verifications/` 内的规范相对路径，字符限字母、数字、点、下划线、连字符和目录分隔符；每个登记文件必须含实际测试。命令模板和项目适配脚本必须将清单视为完整执行范围。
+`adjacent-plan` 只输出清单和命令，`record-*` 只登记证据，不执行测试。主代理运行输出的精确命令，核对框架实际执行的文件与用例、没有跳过或漏跑，再登记真实计数。路径使用 `<root>/verifications/` 内的规范相对路径，字符限字母、数字、点、下划线、连字符和目录分隔符；每个登记文件必须含实际测试。命令模板和项目适配脚本必须将清单视为完整执行范围。
 
 1. **每轮末尾**：`reviewctl adjacent-plan --scope round` 仅选择在本轮 verification 登记的测试。按输出运行后，用 `record-adjacent-batch --status ... --command ... --exit-status ... --tree-hash ... --tested-commit ... --log ... --test-count ... --failed-count ...` 登记。本轮没有测试则跳过。finding 源自更早轮次但本轮才完成验证时，测试计入本轮。
 2. **每次终审前**：`reviewctl adjacent-plan --scope all` 合并历史登记清单，按本节第 4 条核对已登记的升级；无剩余路径时不要求聚合批测。否则在当前 HEAD 对应的代码状态上执行，并用 `record-final-adjacent-batch --attempt K` 加同样的证据参数登记，`K = final_audit_attempt + 1`。记录后 HEAD、路径或测试内容改变时，须重新运行；已有轮末通过记录不能替代本次聚合。代码状态、测试内容和日志真实性由主代理对照原始运行核实。
@@ -342,13 +338,13 @@ reviewctl optimistic-promote --id ID
 
 ### 6.3 发现新问题
 
-1. 运行 `reviewctl advance --to adjudication`；accepted 的问题修复并由验证代理验证。重新裁决终审 finding 时必须保留原来的 `--source final-audit --audit-attempt K`，不能把旧 review finding 改标为终审 finding。
-2. 若终审 finding 最终有 accepted，且 `rounds_consumed < max_rounds`：必须运行 `reviewctl advance --to review` 启动新的常规评审轮，按问题性质选择策略：
+1. 运行 `reviewctl advance --to adjudication` 重开当前轮。逐项修复和验证，完成后再次关轮。HEAD 有变化时重新核对本轮 full 和相邻计划。若候选全部驳回，终审 full 已通过且输入不变，保留有效的轮末门禁。重新裁决终审 finding 时必须保留原来的 `--source final-audit --audit-attempt K`，不能把旧 review finding 改标为终审 finding。
+2. 重新关轮后若终审 finding 最终有 accepted，且常规轮和终审均有剩余预算：必须运行 `reviewctl advance --to review` 启动新的常规评审轮，按问题性质选择策略：
    - 新 P0/P1 或多个高风险区域问题 → 常规广扫（覆盖受影响区域）。
    - 仅回归或单个修复引入的问题 → 回归检查。
    - 不受"倒数第 N 轮"规则限制，但计入 `max_rounds`。
-   随后重新审计，递增 attempt，最多共 3 次。若终审 finding 全部 rejected/deferred 且没有新 accepted，可从 `round_decision` 直接 `advance --to report`，不需要为重复报告再开一轮。
-3. 若有新 accepted 且已达 `max_rounds`：不再启动常规评审轮；问题仍按裁决 → 修复 → 独立验证处理，完成后从 `round_decision` 运行 `reviewctl advance --to report`，再 `reviewctl finalize --status incomplete`，并标注"已修复验证、但缺少独立互补评审轮复核"的项及未修复项。
+   补评完成后重新审计，即使补评恰好用完常规轮预算也要执行。递增 attempt，最多共 3 次。若终审 finding 全部 rejected/deferred 且没有新 accepted，可从 `round_decision` 直接 `advance --to report`，不需要为重复报告再开一轮。
+3. 若有新 accepted 且补评前已达 `max_rounds`：不再启动常规评审轮；问题仍按裁决 → 修复 → 独立验证处理，完成后从 `round_decision` 运行 `reviewctl advance --to report`，再 `reviewctl finalize --status incomplete`，并标注“已修复验证、但缺少独立互补评审轮复核”的项及未修复项。终审后新增的相邻测试走重开轮次的批测，无须补进过去的审计记录。
 4. 第 3 次尝试仍发现需修复的问题：同样处理并报告 INCOMPLETE，不再进行第 4 次审计。
 
 关键规则：所有 finding 必须写在指定证据文件；不得问"是否还有其他问题"或依赖对话记忆；第二阶段只复核，不重复第一阶段已列出的 finding。

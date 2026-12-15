@@ -25,7 +25,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 
 ## 1. 测试与证据
 
-在 baseline 根据项目实际测试耗时和覆盖范围选模式。希望减少全量次数、且有能覆盖普通修复的快速套件时，优先选 `progressive`。沿用已确认的模式。每次 full 都按项目声明的完整命令、原始长测尺度和资源条件执行。
+适用于不同语言及混合仓库。Node.js 和 Git 用于编排，项目使用自己的工具链。主代理在 baseline 根据 CI 和测试发现规则确定[项目测试契约](references/evidence-structure.md#项目测试契约)，将临时根目录（下文 `<root>`，默认 `tests/review`）、命名模板和执行方式交给各角色。按实测耗时和覆盖范围选模式。希望减少全量次数、且有能覆盖普通修复的快速套件时，优先选 `progressive`。沿用已确认的模式。每次 full 都按项目声明的完整命令、原始长测尺度和资源条件执行。
 
 | 被评审项目的门禁 | progressive | default | full-everywhere |
 |---|---|---|---|
@@ -63,11 +63,11 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 
 - **所有阶段**：状态只通过 `reviewctl` 修改；`advance` 会先校验证据，恢复或排查时可单独运行 `validate`；修复提交前运行 `reviewctl guard-commit`。
 - **委派交接**。主代理发送 `references/agent-prompts.md` 的通用交接和角色模板，在本轮交接材料中保存角色与实际会话标识，供复现、验证和终审核对参与者。不同会话可使用同一模型。缺少必需的独立会话时保存阻塞及恢复点，主代理兜底仅适用于本节列出的复现和验证。
-- **review**：每个角色一个独立、只读子代理；至少 3 个不同角色实际开展评审。主代理核对 `review_status`、`blockers`、`uncovered_paths`，按实际覆盖判读本轮结论。用 `reviewctl new-inbox` 创建 inbox；临时测试只写 `tests/review/candidates/`；每个代理必须写 `handoff.json`。
+- **review**：每个角色一个独立、只读子代理；至少 3 个不同角色实际开展评审。主代理核对 `review_status`、`blockers`、`uncovered_paths`，按实际覆盖判读本轮结论。用 `reviewctl new-inbox` 创建 inbox；临时测试只写 `<root>/candidates/`；每个代理必须写 `handoff.json`。
 - **adjudication**：复现必须由未提出该候选的独立代理执行，并写入 `replay-review.md`；提出者不能单独决定自己的 finding；P0/P1、权限/数据完整性/公开 API 或证据异常项，主代理必须检查证据，必要时再委派第二个独立审查。
 - **必须挑战**：所有拟 accepted 的 P0/P1，以及复现结果矛盾或不寻常的证据。无法挑战必须范围项时，必须获得用户明确授权并留痕。
 - **repair**：一个实现代理只处理一个 finding；必须按 TDD 先 RED 后 GREEN；一个 finding 一个提交；进入修复用 `advance --to repair --finding ID`。当前项终结后仍在 `repair` 时，用 `next-finding --finding ID` 切换。
-- **verification**：验证代理不能是实现者；复现证据必须包含 tested commit、tree hash 和测试文件 SHA-256。P0/P1、高风险或复现哈希无法核对时，验证代理必须在修复前 commit 的独立 worktree 重放原始反例；其余可信证据可跳过修复前重放，但仍需运行修复后的反例和 §1 规定的回归范围。至少生成 2 个相邻测试（正常 + 边界）放入 `tests/review/verifications/`，由主代理在轮末及终审前批测；发现缺陷时转为正式测试并登记 finding。无法生成时用 `--adjacent-reason` 说明；验证代理的 `blocked` 结论按 `inconclusive` 记录；失败登记及重验预算见阶段手册 §4。
+- **verification**：验证代理不能是实现者；复现证据必须包含 tested commit、tree hash 和测试文件 SHA-256。P0/P1、高风险或复现哈希无法核对时，验证代理必须在修复前 commit 的独立 worktree 重放原始反例；其余可信证据可跳过修复前重放，但仍需运行修复后的反例和 §1 规定的回归范围。至少生成 2 个相邻测试（正常 + 边界）放入 `<root>/verifications/`，由主代理在轮末及终审前批测；发现缺陷时转为正式测试并登记 finding。无法生成时用 `--adjacent-reason` 说明；验证代理的 `blocked` 结论按 `inconclusive` 记录；失败登记及重验预算见阶段手册 §4。
 - **final_audit**：启动每次终审前，若全历史相邻计划非空，在当前 HEAD 完成聚合批测并记录 attempt、路径、哈希、精确命令、提交、tree、日志及计数；失败须按 finding 流程处理后重跑，终审后有新修复轮则重新聚合。已升级测试按阶段手册 §5.3 核对替代关系，保留原测试。审计代理不得参与过评审、复现、挑战、补强、实现或验证；第一阶段盲扫不得读取 `.review-evidence/` 历史内容；第一阶段保存后才发第二阶段材料；最多 3 次尝试。
 - **主代理兜底**：只有没有未参与该 finding 的独立代理可用（所有可用代理都提交过相关候选，或没有代理可用）且用户明确授权时，主代理才能亲自复现或验证；必须在 `adjudication.md` 标为高风险，并在最终报告单独披露。
 

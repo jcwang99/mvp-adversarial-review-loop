@@ -31,8 +31,7 @@ function initializedProject(t) {
   t.after(() => fs.rmSync(project, { recursive: true, force: true }));
   for (const args of [["init", "-q"], ["config", "user.email", "test@example.com"], ["config", "user.name", "Auth Test"]]) execFileSync("git", args, { cwd: project });
   write(project, "README.md", "fixture\n");
-  write(project, "replay-manual-steps.md", "# Manual test evidence\nmain-agent 高风险\n");
-  execFileSync("git", ["add", "README.md", "replay-manual-steps.md"], { cwd: project });
+  execFileSync("git", ["add", "README.md"], { cwd: project });
   execFileSync("git", ["commit", "-qm", "fixture"], { cwd: project });
   run(project, ["init", "--max-rounds", "2", "--user-confirmed"]);
   return project;
@@ -55,10 +54,10 @@ function fixture(t) {
   const replayEvidence = {
     tested_commit: testedCommit,
     tested_tree_hash: testPolicyFixtures.git(project, ["rev-parse", "HEAD^{tree}"]),
-    test_path: "replay-manual-steps.md",
-    test_sha256: testPolicy.sha256GitFile(project, testedCommit, "replay-manual-steps.md"),
-    command: "manual replay steps",
-    exit_status: 0,
+    test_path: evidence + "/manual-steps.md",
+    test_sha256: testPolicy.sha256File(path.join(project, evidence, "manual-steps.md")),
+    command: "manual",
+    exit_status: null,
   };
   write(project, `${evidence}/replay-review.md`, `# Replay Review\n\n**Status**: reproduced\n\n## Reviewctl Replay Evidence\n\n\`\`\`json\n${JSON.stringify(replayEvidence, null, 2)}\n\`\`\`\n`);
   return project;

@@ -3,6 +3,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const { EVIDENCE } = require("./state");
+const { DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, projectClean, validateAdjacentPaths, checkAdjacentFiles } = require("./test-layout");
 const { gitFileMatchesHead } = require("./staged-baseline");
 
 function section(markdown, title) {
@@ -19,8 +20,27 @@ function section(markdown, title) {
 
 function bullet(sectionText, label) {
   const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = sectionText.match(new RegExp(`^\\s*-\\s*${escaped}:\\s*(.*?)\\s*$`, "im"));
+  const match = sectionText.match(new RegExp(`^[ \\t]*-[ \\t]*${escaped}:[ \\t]*(.*?)[ \\t]*$`, "im"));
   return match ? match[1].trim().replace(/^`|`$/g, "") : "";
+}
+
+function layoutFromScope(scope, errors) {
+  const field = (label, fallback) => {
+    const lines = scope.split("\n").filter(line => new RegExp("^\\s*-\\s*" + label + ":", "i").test(line));
+    if (lines.length > 1) errors.push("baseline.md 重复定义 " + label);
+    return lines.length ? bullet(scope, label) : fallback;
+  };
+  return parseLayout(field("Review test root", DEFAULT_ROOT), field("Test file patterns", "default"), errors);
+}
+
+// Filename checks don't need to re-read potentially large baseline test logs.
+function readLayout(project) {
+  const file = path.join(project, EVIDENCE, "baseline.md");
+  if (!fs.existsSync(file)) return DEFAULT_LAYOUT;
+  const errors = [];
+  const layout = layoutFromScope(section(fs.readFileSync(file, "utf8"), "Test Scope / Regression Policy"), errors);
+  if (errors.length) throw new Error(errors.join("; "));
+  return layout;
 }
 
 function parseBaselinePolicy(project) {
@@ -55,7 +75,9 @@ function parseBaselinePolicy(project) {
     optimisticEligibleSeverities: (bullet(scope, "Optimistic eligible severities") || "P2,P3")
       .split(",").map((value) => value.trim()).filter(Boolean),
     fullCommand: bullet(scope, "Full test command"),
+    layout: layoutFromScope(scope, errors),
     adjacentCommand: bullet(scope, "Adjacent test command"),
+    selectorFlag: bullet(scope, "Adjacent selector flag"),
   };
   const baselineTestValues = bullet(scope, "Expected test count").split("/").map((value) => /^\d+$/.test(value.trim()) ? Number(value) : NaN);
   policy.baselineTestCounts = {
@@ -168,36 +190,36 @@ function parseBaselinePolicy(project) {
       errors.push("缩放 fast profile 必须填写 Fast profile semantics，说明保留契约和未覆盖语义");
     }
   }
-  if (policy.adjacentCommand && policy.adjacentCommand.trim() === policy.fullCommand.trim()) {
-    errors.push("Adjacent test command 必须与 Full test command 分开配置");
+  const template = policy.adjacentCommand;
+  const placeholders = template.match(/\{[^{}]*\}/g) || [];
+  if (!template || template === policy.fullCommand || placeholders.length !== 1 ||
+      !/\S[ \t]+\{test_(?:paths|stems)\}$/.test(template) || /[|;&<>`*?]|(?:^|\s)#|--passWithNoTests/i.test(template) ||
+      template.replace(/\\/g, "/").toLowerCase().includes(policy.layout.root.toLowerCase() + "/verifications")) {
+    errors.push("Adjacent test command 必须独立配置，以唯一的 {test_paths} 或 {test_stems} 结尾，不能扫描目录或吞掉失败");
   }
-  if (policy.adjacentCommand && (policy.adjacentCommand.match(/\{test_paths\}/g) || []).length !== 1) {
-    errors.push("Adjacent test command 必须且只能包含一个 {test_paths} 占位符");
+  if (policy.selectorFlag && !/^--?[a-z][a-z0-9-]*$/i.test(policy.selectorFlag)) {
+    errors.push("Adjacent selector flag 必须是单个选项，如 --test");
   }
-  if (policy.adjacentCommand && (!/\S[ \t]+\{test_paths\}$/.test(policy.adjacentCommand.trim()) || /[|;&<>`]|(?:^|\s)#/.test(policy.adjacentCommand) || /\|\|\s*true|--passWithNoTests/i.test(policy.adjacentCommand))) {
-    errors.push("Adjacent test command 必须以 {test_paths} 结尾，且不得附加其他路径、shell 操作符或吞掉失败的选项");
-  }
-  if (/tests[/\\]review[/\\]verifications|[*?]/i.test(policy.adjacentCommand)) errors.push("Adjacent test command 不得扫描相邻测试目录或使用通配符；仅使用 {test_paths} 清单");
-  if (/^cargo(?:\.exe)?\s+(?:\+\S+\s+)?test\b.*\s--test\s+\{test_paths\}$/i.test(policy.adjacentCommand)) {
-    errors.push("Adjacent test command: cargo test --test 接受目标名，不接受路径清单；改用按 {test_paths} 精确选择目标的项目适配脚本");
+  if (/^cargo(?:\.exe)?\s+(?:\+\S+\s+)?test\b/i.test(template) &&
+      (/\s--test\s/.test(template) || policy.selectorFlag !== "--test" || placeholders[0] !== "{test_stems}")) {
+    errors.push("cargo test --test 接受目标名，请用 cargo test {test_stems} 和 Adjacent selector flag: --test，或使用项目适配脚本");
   }
   return { policy, errors };
 }
 
-function validateAdjacentPaths(paths) {
-  if (!Array.isArray(paths) || paths.some((file) => typeof file !== "string" || !/^tests\/review\/verifications\/[A-Za-z0-9_./-]+$/.test(file) || file.split("/").some((part) => !part || part === "." || part === ".."))) {
-    throw new Error("相邻测试必须是 tests/review/verifications/ 内的规范相对路径，使用字母、数字、点、下划线、斜杠或连字符");
-  }
-  if (new Set(paths).size !== paths.length) throw new Error("相邻测试路径不得重复");
-}
-
-function expandAdjacentCommand(template, paths) {
-  validateAdjacentPaths(paths);
-  return String(template).replace("{test_paths}", paths.join(" "));
+function expandAdjacentCommand(policy, paths) {
+  validateAdjacentPaths(paths, policy.layout);
+  const stems = policy.adjacentCommand.endsWith("{test_stems}");
+  const selectors = paths.map(file => stems ? path.posix.parse(file).name : file);
+  if (selectors.some(value => !value || value.startsWith("-"))) throw new Error("相邻测试选择器不得为空或以 - 开头");
+  if (new Set(selectors).size !== selectors.length) throw new Error("相邻测试选择器重复，请使用 {test_paths} 及项目适配脚本");
+  const args = selectors.map(value => policy.selectorFlag ? policy.selectorFlag + " " + value : value);
+  return policy.adjacentCommand.replace(/\{test_(?:paths|stems)\}$/, args.join(" "));
 }
 
 function hasExactCommand(log, command) {
-  return String(log).replace(/\r/g, "").split("\n").includes(`COMMAND=${command}`);
+  // Inconclusive runs can have a command but no exit status.
+  return matchesLogMarkers(String(log), "COMMAND", command, null);
 }
 
 function roundAdjacentPaths(state, round) {
@@ -250,6 +272,12 @@ function validateAdjacentPromotions(project, state, data, errors) {
       continue;
     }
     if (!promotion.reason || !/^[0-9a-f]{64}$/i.test(promotion.test_sha256 || "")) errors.push(`相邻测试升级缺少覆盖理由或源测试哈希：${promotion.test_path}`);
+    try {
+      checkAdjacentFiles(project, [promotion.test_path], readLayout(project), true);
+    } catch (error) {
+      errors.push(error.message);
+      continue;
+    }
     const source = path.resolve(project, promotion.test_path);
     if (fs.existsSync(source) && sha256File(source) !== promotion.test_sha256) errors.push(`相邻测试升级源文件哈希不匹配：${promotion.test_path}`);
     try {
@@ -300,12 +328,29 @@ function sameEvidenceFile(project, first, second) {
 }
 
 function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND") {
-  const lines = fs.readFileSync(logPath, "utf8").split(/\r?\n/);
+  return matchesLogMarkers(fs.readFileSync(logPath, "utf8"), commandKey, command, `EXIT_CODE=${exitStatus}`);
+}
+
+function matchesLogMarkers(log, commandKey, command, exitLine) {
+  const lines = log.split(/\r?\n/);
+  const expected = `${commandKey}=${command}`;
+  const marker = lines.findIndex((line) => /^REVIEWCTL_(?:BEGIN|END)=/.test(line));
+  if (marker !== -1) {
+    // Only the runner's header and footer count. Candidate metadata occupies lines 2 and 3.
+    const id = /^REVIEWCTL_BEGIN=([0-9a-f]{32})$/.exec(lines[marker])?.[1];
+    const candidate = marker === 3 && /^(?:QUALITY_)?TREE_HASH=/.test(lines[1]) && lines[2].startsWith("CANDIDATE_REF=");
+    if (!id || lines[0] !== expected || (marker !== 1 && !candidate)) return false;
+    if (exitLine === null) return true;
+    return lines.at(-3) === exitLine && lines.at(-2) === `REVIEWCTL_END=${id}` && lines.at(-1) === "";
+  }
+
+  // Unmarked historical and manual logs require unique, exact markers.
   const commandMarker = commandKey === "QUALITY_COMMAND" ? /^\s*QUALITY_COMMAND\s*=/ : /^\s*COMMAND\s*=/;
   const commands = lines.filter((line) => commandMarker.test(line));
+  if (commands.length !== 1 || commands[0] !== expected) return false;
+  if (exitLine === null) return true;
   const exits = lines.filter((line) => /^\s*EXIT_CODE\s*=/.test(line));
-  return commands.length === 1 && commands[0] === `${commandKey}=${command}` &&
-    exits.length === 1 && exits[0] === `EXIT_CODE=${exitStatus}`;
+  return exits.length === 1 && exits[0] === exitLine;
 }
 
 function parseJsonSection(markdown, heading, label) {
@@ -497,11 +542,29 @@ function validateTestedCommit(project, testedCommit, expectedTree, label, errors
   }
 }
 
-function validateAdjacentBatch(project, round, state, data, errors) {
+function validateBatchFiles(project, state, policy, paths, batch, label, errors) {
+  const cleaned = state.current_phase === "report" || ["converged", "converged_with_manual_merge", "incomplete"].includes(state.overall_status);
+  try {
+    if (!policy?.adjacentCommand || batch.command !== expandAdjacentCommand(policy, paths)) {
+      errors.push(label + ": adjacent batch command 必须精确运行登记路径");
+    }
+    checkAdjacentFiles(project, paths, policy?.layout, cleaned);
+    for (const file of paths) {
+      const absolute = path.resolve(project, file);
+      if (fs.existsSync(absolute) && sha256File(absolute) !== String(batch.test_hashes?.[file] || "").toLowerCase()) {
+        errors.push(label + ": adjacent test hash 不匹配：" + file);
+      }
+    }
+  } catch (error) {
+    errors.push(label + ": " + error.message);
+  }
+}
+
+function validateAdjacentBatch(project, round, state, data, errors, policy = parseBaselinePolicy(project).policy) {
   const batch = round?.adjacent_batch;
   const expectedPaths = roundAdjacentPaths(state, round.round);
   if (!expectedPaths.length) return;
-  if (!parseBaselinePolicy(project).policy?.adjacentCommand) {
+  if (!policy?.adjacentCommand) {
     errors.push(`round ${round.round}: baseline.md 缺少 Adjacent test command`);
     return;
   }
@@ -522,9 +585,7 @@ function validateAdjacentBatch(project, round, state, data, errors) {
   if (!Array.isArray(batch.test_paths) || JSON.stringify([...batch.test_paths].sort()) !== JSON.stringify(expectedPaths)) {
     errors.push(`round ${round.round}: adjacent_batch.test_paths 必须精确覆盖本轮所有相邻测试`);
   }
-  if (!batch.command || batch.command !== expandAdjacentCommand(parseBaselinePolicy(project).policy?.adjacentCommand || "", expectedPaths)) {
-    errors.push(`round ${round.round}: adjacent batch command 必须精确运行本轮登记路径`);
-  }
+  validateBatchFiles(project, state, policy, expectedPaths, batch, "round " + round.round, errors);
   if (!isTreeHash(batch.tree_hash)) {
     errors.push(`round ${round.round}: adjacent batch tree hash 无效`);
   } else {
@@ -535,15 +596,6 @@ function validateAdjacentBatch(project, round, state, data, errors) {
       require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", batch.tested_commit, "HEAD"], { cwd: project, stdio: "ignore" });
     } catch (error) {
       errors.push(`round ${round.round}: adjacent batch tested_commit 无效或不在 HEAD 历史中：${error.message}`);
-    }
-  }
-  const reviewTestsCleaned = state.current_phase === "report" || ["converged", "converged_with_manual_merge", "incomplete"].includes(state.overall_status);
-  for (const filename of expectedPaths) {
-    const absolute = path.resolve(project, filename);
-    if (!fs.existsSync(absolute)) {
-      if (!reviewTestsCleaned) errors.push(`round ${round.round}: adjacent test 不存在：${filename}`);
-    } else if (sha256File(absolute).toLowerCase() !== String(batch.test_hashes?.[filename] || "").toLowerCase()) {
-      errors.push(`round ${round.round}: adjacent test hash 不匹配：${filename}`);
     }
   }
   if (batch.status === "pass") {
@@ -579,7 +631,7 @@ function validateAdjacentBatch(project, round, state, data, errors) {
   }
 }
 
-function validateRoundRegression(project, round, errors, { requireCurrentHead = true } = {}) {
+function validateRoundRegression(project, round, errors, { requireCurrentHead = true, baseline = parseBaselinePolicy(project) } = {}) {
   const gate = round?.regression_gate;
   if (!gate) {
     errors.push(`round ${round?.round}: 缺少 progressive full regression gate`);
@@ -602,7 +654,6 @@ function validateRoundRegression(project, round, errors, { requireCurrentHead = 
   } else if (gate.status !== "inconclusive" || gate.evidence_sha256 !== null) {
     errors.push(`round ${round.round}: 只有无运行结果的 inconclusive gate 可省略证据文件`);
   }
-  const baseline = parseBaselinePolicy(project);
   errors.push(...baseline.errors);
   if (!baseline.policy) return;
   if (gate.command !== baseline.policy.fullCommand) errors.push(`round ${round.round}: regression gate 命令必须匹配 baseline full command`);
@@ -632,8 +683,11 @@ function validateRoundRegression(project, round, errors, { requireCurrentHead = 
     if (gate.reused_from) {
       if (requireCurrentHead) {
         if (sha256File(path.join(project, EVIDENCE, "baseline.md")) !== gate.baseline_sha256) errors.push("baseline 已变更，必须重新运行 full");
-        const dirty = require("node:child_process").execFileSync("git", ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "--", ".", ":(exclude).review-evidence", ":(exclude)tests/review"], { cwd: project, encoding: "utf8" });
-        if (dirty) errors.push("被评审项目有未提交改动，不能复用 full");
+        try {
+          if (!projectClean(project, baseline.policy.layout)) errors.push("被评审项目有未提交改动，不能复用 full");
+        } catch (error) {
+          errors.push(error.message);
+        }
       }
     }
   } else if (gate.status === "fail") {
@@ -666,10 +720,19 @@ function adjacentTestPaths(state, project) {
   return state.adjacent_registry.filter((entry) => !promoted.has(entry.test_path)).map((entry) => entry.test_path).sort();
 }
 
-function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1) {
+function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1, policy = parseBaselinePolicy(project).policy) {
   const batches = state.final_audit?.preflight_batches;
   const batch = (Array.isArray(batches) ? batches : []).find((item) => item?.attempt === attempt);
-  const paths = adjacentTestPaths(state, project);
+  // If audit findings exhausted the remaining budget, the preflight is historical.
+  // Its recorded selection predates those fixes. They still block convergence.
+  const historical = state.current_phase === "report" && data.findings.some(finding =>
+    finding.source === "final-audit" && finding.audit_attempt === attempt && finding.decision === "accepted");
+  const paths = historical ? batch?.test_paths : adjacentTestPaths(state, project);
+  if (historical && !batch) return;
+  if (!Array.isArray(paths) || (historical && (!paths.length || paths.some(file => !state.adjacent_registry.some(entry => entry.test_path === file))))) {
+    errors.push("final audit attempt " + attempt + ": 历史批测路径未登记");
+    return;
+  }
   if (!paths.length) return;
   if (!batch) {
     errors.push(`final audit attempt ${attempt}: 缺少终审前全历史相邻测试批测`);
@@ -686,27 +749,18 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
   if (!Array.isArray(batch.test_paths) || JSON.stringify([...batch.test_paths].sort()) !== JSON.stringify(paths)) {
     errors.push(`final audit attempt ${attempt}: test_paths 必须覆盖所有已完成轮次的相邻测试`);
   }
-  const policy = parseBaselinePolicy(project).policy;
-  if (!policy?.adjacentCommand || batch.command !== expandAdjacentCommand(policy.adjacentCommand, paths)) {
-    errors.push(`final audit attempt ${attempt}: command 必须精确运行所有历史相邻测试`);
-  }
+  validateBatchFiles(project, state, policy, paths, batch, "final audit attempt " + attempt, errors);
   try {
     const head = require("node:child_process").execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
-    if (batch.tested_commit !== head) errors.push(`final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
+    const expected = historical ? state.final_audit.attempts.find(item => item.attempt === attempt)?.full_evidence?.tested_commit : head;
+    if (historical && batch.tested_commit !== expected) errors.push("历史聚合批测必须对应当时的审计提交");
+    if (!historical && batch.tested_commit !== head) errors.push(`final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
     if (!batch.tested_commit || gitTree(project, batch.tested_commit).toLowerCase() !== String(batch.tree_hash || "").toLowerCase()) {
       errors.push(`final audit attempt ${attempt}: tree_hash 与 tested_commit 不一致`);
     }
     require("node:child_process").execFileSync("git", ["merge-base", "--is-ancestor", batch.tested_commit, "HEAD"], { cwd: project, stdio: "ignore" });
   } catch (error) {
     errors.push(`final audit attempt ${attempt}: tested_commit 无效或不在 HEAD 历史中：${error.message}`);
-  }
-  for (const filename of paths) {
-    if (!fs.existsSync(path.resolve(project, filename))) {
-      if (!["converged", "converged_with_manual_merge", "incomplete"].includes(state.overall_status)) errors.push(`final audit attempt ${attempt}: adjacent test 不存在：${filename}`);
-    }
-    else if (sha256File(path.resolve(project, filename)).toLowerCase() !== String(batch.test_hashes?.[filename] || "").toLowerCase()) {
-      errors.push(`final audit attempt ${attempt}: adjacent test hash 不匹配：${filename}`);
-    }
   }
   if (!["pass", "fail", "inconclusive"].includes(batch.status)) errors.push(`final audit attempt ${attempt}: status 非法`);
   if (!Number.isSafeInteger(batch.test_count) || !Number.isSafeInteger(batch.failed_count) || batch.test_count < 0 || batch.failed_count < 0 || batch.failed_count > batch.test_count) errors.push(`final audit attempt ${attempt}: 测试计数非法`);
@@ -748,9 +802,8 @@ function parseImplementationEvidence(project, filename, expectedTreeHash = null,
   return { run, fastRun, qualityRun, evidence, policy: baseline.policy, errors };
 }
 
-function validateVerificationEvidence(project, finding, config, filename, expectedHeadTree = null, { historical = false } = {}) {
+function validateVerificationEvidence(project, finding, config, filename, expectedHeadTree = null, { historical = false, baseline = parseBaselinePolicy(project) } = {}) {
   const errors = [];
-  const baseline = parseBaselinePolicy(project);
   errors.push(...baseline.errors);
   if (!baseline.policy) return errors;
   if (!fs.existsSync(filename)) return [...errors, "缺少 verification-result.md"];
@@ -929,6 +982,7 @@ function validateVerificationEvidence(project, finding, config, filename, expect
 
 module.exports = {
   parseBaselinePolicy,
+  readLayout,
   resolveEvidencePath,
   parseJsonSection,
   parseImplementationEvidence,

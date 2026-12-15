@@ -257,9 +257,26 @@ function completedRounds(state) {
     .sort((a, b) => a.round - b.round);
 }
 
+function reopenCurrentRound(state) {
+  const round = roundEntry(state, state.current_round);
+  assert(round?.status === "completed", "只能重开已完成的当前轮次");
+  round.status = "in_progress";
+  round.completed_at = null;
+  state.rounds_consumed = completedRounds(state).length;
+}
+
 function lastAudit(state) {
   const attempts = state.final_audit && state.final_audit.attempts;
   return attempts && attempts.find((attempt) => attempt.attempt === state.final_audit_attempt) || null;
+}
+
+function auditReentryTarget(state, config, auditFindings) {
+  if (state.final_audit_attempt >= 3) return "report";
+  // The follow-up review may itself have used the last regular round.
+  const auditedRound = lastAudit(state)?.round ?? state.final_audit.reentry_after_round;
+  if (state.rounds_consumed > auditedRound) return "final_audit";
+  return auditFindings.some((finding) => finding.decision === "accepted") && canTriggerNewRound(state, config)
+    ? "review" : "report";
 }
 
 function validateConfig(config) {
@@ -692,15 +709,17 @@ function convergenceReasons(state, config, data, target, options = {}) {
     const auditFindings = findings.filter(
       (finding) => finding.source === "final-audit" && finding.audit_attempt === audit.attempt
     );
-    const auditAccepted = auditFindings.filter((finding) => finding.decision === "accepted");
     if (audit.new_issues > auditFindings.length) {
       reasons.push(
         `最终审计报告了 ${audit.new_issues} 个新问题，但只记录了 ${auditFindings.length} 个 finding 的裁决`
       );
     }
-    if (auditAccepted.length > 0) {
-      if (state.final_audit_attempt >= 3 || state.rounds_consumed >= config.max_rounds) {
+    if (auditFindings.some((finding) => finding.decision === "accepted")) {
+      const next = auditReentryTarget(state, config, auditFindings);
+      if (next === "report") {
         reasons.push("最终审计仍有 accepted finding，但没有可用的新常规轮/审计预算，不能声称收敛");
+      } else if (next === "final_audit") {
+        reasons.push("最终审计新 accepted finding 已完成补评，仍须重新终审");
       } else {
         reasons.push("最终审计新 accepted finding 尚未经过新的常规评审轮和重新审计");
       }
@@ -759,7 +778,9 @@ module.exports = {
   roundEntry,
   ensureRound,
   completedRounds,
+  reopenCurrentRound,
   lastAudit,
+  auditReentryTarget,
   validateConfig,
   validateState,
   validateFindings,

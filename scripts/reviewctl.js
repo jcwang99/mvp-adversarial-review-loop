@@ -5,6 +5,7 @@ const path = require("node:path");
 const readline = require("node:readline/promises");
 const { execFileSync, spawnSync } = require("node:child_process");
 const testPolicy = require("./lib/test-policy");
+const { DEFAULT_ROOT, checkLayout, checkAdjacentFiles, projectClean, isReviewArtifact } = require("./lib/test-layout");
 
 const {
   EVIDENCE,
@@ -44,7 +45,9 @@ const {
   roundEntry,
   ensureRound,
   completedRounds,
+  reopenCurrentRound,
   lastAudit,
+  auditReentryTarget,
   validateConfig,
   validateState,
   validateFindings,
@@ -67,7 +70,6 @@ const {
   guardCommit,
   isAdjacentTestFile,
   hasFormalReproduction,
-  testMatchesFinding,
   isFormalTestFile,
   gitTracks,
   gitCommitIsAncestor,
@@ -212,7 +214,7 @@ function initTemplates(project) {
         "- Long-running test inventory: [none | stable test IDs separated by commas; required for all modes]",
         "- Full runtime scale: [original time/data scale and critical resource conditions; not_applicable only when no long-running tests]",
         "- Time/volume scaling evidence: [TODO; use not_applicable when no scaling]",
-        "- Code quality command: [formatter/linter/type-check command; Rust normally cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features -- -D warnings; otherwise not_applicable: reason]",
+        "- Code quality command: [project formatter/linter/type-check command or not_applicable: reason]",
         "- Code quality policy: [required before each repair commit; scope and any documented waiver]",
         "- Baseline code quality result: [pass | not_applicable]",
         "- Baseline code quality log: [path under .review-evidence/ or not_applicable]",
@@ -220,7 +222,10 @@ function initTemplates(project) {
         "- Optimistic max active worktrees: 1",
         "- Optimistic eligible severities: P2,P3",
         "- Full test command: [TODO]",
+        `- Review test root: ${DEFAULT_ROOT}`,
+        "- Test file patterns: default",
         "- Adjacent test command: [TODO]",
+        "- Adjacent selector flag:",
         "- High-risk paths: [TODO]",
         "- Verification default: impacted; P0/P1/high-risk/full-everywhere rerun full",
         "- Notes: [TODO]",
@@ -388,7 +393,8 @@ function commandRecordAdjacentBatch(flags) {
     failures: flags["failed-finding"] ? (Array.isArray(flags["failed-finding"]) ? flags["failed-finding"] : [flags["failed-finding"]]) : [],
     reason: stringFlag(flags, "reason", { fallback: null }),
   };
-  const expectedCommand = testPolicy.expandAdjacentCommand(policy.policy.adjacentCommand, testPaths);
+  checkAdjacentFiles(project, testPaths, policy.policy.layout);
+  const expectedCommand = testPolicy.expandAdjacentCommand(policy.policy, testPaths);
   if (batch.command !== expectedCommand) fail(`command 必须精确运行当前轮登记的相邻测试路径（adjacent-plan --scope round）：${expectedCommand}`);
   if (!/^[0-9a-f]{40,64}$/i.test(batch.tree_hash) || testPolicy.gitTree(project, batch.tested_commit).toLowerCase() !== batch.tree_hash.toLowerCase()) {
     fail("tree-hash 必须匹配 tested-commit 的 tree");
@@ -396,7 +402,7 @@ function commandRecordAdjacentBatch(flags) {
   if (batch.tested_commit !== gitHead(project)) fail("本轮相邻批测必须在当前 HEAD 上运行");
   if (status === "pass" && (batch.exit_status !== 0 || batch.failed_count !== 0 || batch.failures.length)) fail("pass 必须退出码为 0、零失败且无 failed-finding");
   if (status === "fail" && (batch.exit_status === 0 || batch.failed_count < 1 || batch.failures.length === 0)) fail("fail 必须非零退出且列出 --failed-finding");
-  if (status === "fail" && batch.failures.some((id) => !testPaths.some((file) => testMatchesFinding(file, String(id).toUpperCase())))) {
+  if (status === "fail" && batch.failures.some((id) => !state.adjacent_registry.some(entry => entry.round === state.current_round && entry.finding_id === String(id).toUpperCase()))) {
     fail("failed-finding 必须对应本轮相邻测试所属 finding");
   }
   if (status === "inconclusive" && !batch.reason) fail("inconclusive 必须提供 --reason");
@@ -511,8 +517,18 @@ function commandRecordRoundRegression(flags) {
     reason: stringFlag(flags, "reason", { fallback: null }),
     recorded_at: now(),
   };
+  if (!reuse && run.log) {
+    const previous = state.rounds.flatMap(item => [item.regression_gate, ...item.regression_gate_attempts]);
+    // A byte-for-byte copy of a runner log carries the same random run ID.
+    const knownHashes = [state.last_full_run?.log_sha256, ...previous.map(item => item?.log_sha256)];
+    const copied = knownHashes.includes(logHash) && /^REVIEWCTL_BEGIN=[0-9a-f]{32}$/m.test(readText(path.resolve(project, run.log)));
+    if (copied || previous.some(item => testPolicy.sameEvidenceFile(project, item?.run?.log, run.log) ||
+        (item?.evidence_file && testPolicy.sameEvidenceFile(project, item.evidence_file, inputRelative)))) {
+      fail("轮末实跑需要新的独立日志和证据文件，已有运行只能通过 --reuse 引用");
+    }
+  }
   const checkErrors = [];
-  testPolicy.validateRoundRegression(project, { ...round, regression_gate: gate }, checkErrors);
+  testPolicy.validateRoundRegression(project, { ...round, regression_gate: gate }, checkErrors, { baseline: policy });
   if (checkErrors.length) fail(checkErrors.join("; "));
 
   if (round.regression_gate) round.regression_gate_attempts.push(round.regression_gate);
@@ -539,6 +555,7 @@ function commandRecordFinalAdjacentBatch(flags) {
   if (policy.errors.length) fail(policy.errors.join("; "));
   const status = stringFlag(flags, "status", { required: true });
   if (!["pass", "fail", "inconclusive"].includes(status)) fail("status 必须是 pass、fail 或 inconclusive");
+  checkAdjacentFiles(project, paths, policy.policy.layout);
   const batch = {
     attempt,
     round: state.current_round,
@@ -555,13 +572,13 @@ function commandRecordFinalAdjacentBatch(flags) {
     test_paths: paths,
     test_hashes: Object.fromEntries(paths.map((file) => [file, testPolicy.sha256File(path.resolve(project, file))])),
   };
-  const expectedCommand = testPolicy.expandAdjacentCommand(policy.policy.adjacentCommand, paths);
+  const expectedCommand = testPolicy.expandAdjacentCommand(policy.policy, paths);
   if (batch.command !== expectedCommand) fail(`command 必须精确运行所有历史相邻测试路径（adjacent-plan --scope all）：${expectedCommand}`);
   if (!/^[0-9a-f]{40,64}$/i.test(batch.tree_hash) || testPolicy.gitTree(project, batch.tested_commit).toLowerCase() !== batch.tree_hash.toLowerCase()) fail("tree-hash 必须匹配 tested-commit 的 tree");
   if (batch.tested_commit !== gitHead(project)) fail("终审前聚合批测必须在当前 HEAD 上运行");
   if (batch.test_count < 0 || batch.failed_count < 0 || batch.failed_count > batch.test_count) fail("测试计数非法");
   if (status === "pass" && (batch.exit_status !== 0 || batch.failed_count !== 0 || batch.test_count < paths.length || batch.failures.length)) fail("pass 必须退出码为 0、零失败且覆盖全部测试文件");
-  if (status === "fail" && (batch.exit_status === 0 || batch.failed_count < 1 || !batch.failures.length || batch.failures.some((id) => !paths.some((file) => testMatchesFinding(file, id))))) fail("fail 必须有非零退出码、失败计数和失败测试原所属 --failed-finding");
+  if (status === "fail" && (batch.exit_status === 0 || batch.failed_count < 1 || !batch.failures.length || batch.failures.some((id) => !state.adjacent_registry.some(entry => entry.finding_id === id && paths.includes(entry.test_path))))) fail("fail 必须有非零退出码、失败计数和失败测试原所属 --failed-finding");
   if (status === "inconclusive" && !batch.reason) fail("inconclusive 必须提供 --reason");
   const logErrors = testPolicy.validateAdjacentLog(project, batch, state);
   if (logErrors.length) fail(logErrors.join("; "));
@@ -588,7 +605,8 @@ function commandAdjacentPlan(flags) {
   const policy = testPolicy.parseBaselinePolicy(project);
   if (policy.errors.length) fail(policy.errors.join("; "));
   const paths = scope === "round" ? testPolicy.roundAdjacentPaths(state, state.current_round) : testPolicy.adjacentTestPaths(state, project);
-  console.log(JSON.stringify({ scope, test_paths: paths, command: paths.length ? testPolicy.expandAdjacentCommand(policy.policy.adjacentCommand, paths) : null }, null, 2));
+  checkAdjacentFiles(project, paths, policy.policy.layout);
+  console.log(JSON.stringify({ scope, test_paths: paths, command: paths.length ? testPolicy.expandAdjacentCommand(policy.policy, paths) : null }, null, 2));
 }
 
 function commandPromoteAdjacentTest(flags) {
@@ -600,7 +618,7 @@ function commandPromoteAdjacentTest(flags) {
   const formal = stringFlag(flags, "formal-test", { required: true });
   const entry = state.adjacent_registry.find((item) => item.test_path === test);
   if (!entry || roundEntry(state, entry.round)?.adjacent_batch?.status !== "pass") fail("只能升级已通过轮末批测的已登记相邻测试");
-  if (!fs.existsSync(path.resolve(project, test))) fail("升级前必须保留原始相邻测试文件及其哈希证据");
+  checkAdjacentFiles(project, [test], testPolicy.readLayout(project));
   if (state.adjacent_promotions.some((item) => item.test_path === test)) fail("该相邻测试已经升级");
   if (!target || target.verification !== "pass" || !(target.test_files || []).includes(formal)) fail("目标必须是已验证 finding 的正式回归测试");
   if (!gitFileMatchesHead(project, formal)) fail("正式回归测试必须已提交并匹配 HEAD");
@@ -638,17 +656,31 @@ function assertAuditCount(data, audit, context) {
   }
 }
 
+const DEFERRED_DECISIONS = { include: "accepted", continue: "deferred", reject: "rejected" };
+
+function needsDeferredReview(finding, round) {
+  // A repair can return to adjudication after include changed the decision.
+  return finding && Number(finding.id.match(FINDING_ID)?.[1]) < round &&
+    (finding.decision === "deferred" || finding.deferred_review_round === round);
+}
+
+function hasCounterEvidence(evidenceDir) {
+  const statuses = reportDecisions(readText(path.join(evidenceDir, "replay-review.md")), "status");
+  return statuses.length === 1 && statuses[0] === "not-reproduced";
+}
+
 function commandRecordDeferredReview(flags) {
   const project = projectRoot(flags);
   const { config, state, data } = loadAll(project);
   if (state.current_phase !== "adjudication") fail("record-deferred-review 只能在 adjudication 阶段使用");
   const id = stringFlag(flags, "id", { required: true }).toUpperCase();
   const finding = findingById(data, id);
-  if (finding?.decision !== "deferred" || !(Number(id.match(FINDING_ID)?.[1]) < state.current_round)) {
-    fail(`${id} 必须是更早轮次的 deferred finding`);
-  }
   const action = stringFlag(flags, "action", { required: true });
   if (!DEFERRED_REVIEW_ACTIONS.includes(action)) fail("--action 必须是 include、continue 或 reject");
+  if (!needsDeferredReview(finding, state.current_round)) fail(`${id} 必须是更早轮次的 deferred finding`);
+  if (finding.decision !== "deferred" && !(finding.deferred_review_action === "include" && action === "reject")) {
+    fail(`${id}: 变更已复核的裁决请使用 record-finding 并附复核结论和理由`);
+  }
   const reason = stringFlag(flags, "reason", { required: true });
   if (action === "continue") {
     if (flags["challenge-result"] !== undefined || flags["reproduced-by"] !== undefined) {
@@ -772,10 +804,7 @@ function commandRecordFinding(flags) {
   }
   const deferredReviewAction = stringFlag(flags, "deferred-review-action", { fallback: null });
   const deferredReviewReason = stringFlag(flags, "deferred-review-reason", { fallback: null });
-  const isPriorDeferred =
-    Boolean(existingFinding) &&
-    existingFinding.decision === "deferred" &&
-    Number(match[1]) < state.current_round;
+  const isPriorDeferred = needsDeferredReview(existingFinding, state.current_round);
   if (isPriorDeferred) {
     if (!deferredReviewAction) {
       fail(`${id}: 复核更早轮次的 deferred 必须提供 --deferred-review-action include|continue|reject`);
@@ -786,7 +815,7 @@ function commandRecordFinding(flags) {
     if (!deferredReviewReason) {
       fail(`${id}: 复核更早轮次的 deferred 必须提供 --deferred-review-reason`);
     }
-    const expectedDecision = { include: "accepted", continue: "deferred", reject: "rejected" }[deferredReviewAction];
+    const expectedDecision = DEFERRED_DECISIONS[deferredReviewAction];
     if (decision !== expectedDecision) {
       fail(`${id}: deferred-review-action=${deferredReviewAction} 需要 --decision ${expectedDecision}`);
     }
@@ -855,11 +884,8 @@ function commandRecordFinding(flags) {
   if (decision !== "needs-evidence") {
     const errors = [];
     validateReplayEvidence(project, evidenceDir, id, errors);
-    if (isPriorDeferred && decision === "rejected" && !errors.length) {
-      const statuses = reportDecisions(readText(path.join(evidenceDir, "replay-review.md")), "status");
-      if (statuses.length !== 1 || statuses[0] !== "not-reproduced") {
-        fail(`${id}: reject 需要 replay-review.md 记录新的反证及唯一 Status: not-reproduced`);
-      }
+    if (existingFinding && decision === "rejected" && !errors.length && !hasCounterEvidence(evidenceDir)) {
+      fail(`${id}: reject 需要 replay-review.md 记录新的反证及唯一 Status: not-reproduced`);
     }
     if (errors.length) fail(errors.join("; "));
   }
@@ -960,11 +986,6 @@ function gitStatusClean(project) {
   return gitOutput(project, ["status", "--porcelain"]) === "";
 }
 
-function optimisticMainClean(project) {
-  return gitOutput(project, ["status", "--porcelain", "--untracked-files=all", "--", ".",
-    `:(exclude)${EVIDENCE}`, ":(exclude)tests/review"]) === "";
-}
-
 function optimisticEntry(state, id) {
   return state.optimistic_repairs.find((entry) => entry.finding_id === id) || null;
 }
@@ -1018,7 +1039,7 @@ function commandOptimisticStart(flags) {
   const previous = optimisticEntry(state, id);
   if (previous && !["discarded", "stale", "conflict"].includes(previous.status)) fail(`${id} 已有活动或已提升的乐观修复记录`);
   if (activeOptimisticRepairs(state).length >= policy.optimisticMaxWorktrees) fail("已达到乐观修复 worktree 数量上限");
-  if (!optimisticMainClean(project)) fail("主工作树包含非评审临时改动；乐观修复只从无源代码用户改动的 HEAD 创建");
+  if (!projectClean(project, policy.layout)) fail("主工作树包含非评审临时改动；乐观修复只从无源代码用户改动的 HEAD 创建");
   const worktree = normalizeWorktreePath(project, stringFlag(flags, "worktree", { required: true }));
   if (fs.existsSync(worktree)) fail(`worktree 路径已存在：${worktree}`);
   const baseCommit = gitOutput(project, ["rev-parse", "HEAD"]);
@@ -1065,7 +1086,7 @@ function commandOptimisticRecord(flags) {
   if (gitOutput(entry.worktree, ["rev-parse", "HEAD"]) !== candidate) fail("candidate-commit 必须是候选 worktree 当前 HEAD");
   if (!gitCommitIsAncestor(project, entry.base_commit, candidate)) fail("candidate commit 必须基于 base_commit");
   const changed = gitNameOnlyPaths(project, ["diff", "--no-renames", "--name-only", "--ignore-submodules=none", "-z", entry.base_commit, candidate]);
-  if (!changed.length || changed.some((file) => file.startsWith(`${EVIDENCE}/`) || file.startsWith("tests/review/"))) fail("候选补丁包含禁止文件或没有改动");
+  if (!changed.length || changed.some((file) => isReviewArtifact(file, policy.layout))) fail("候选补丁包含禁止文件或没有改动");
   const testStatus = stringFlag(flags, "test-status", { required: true });
   const qualityStatus = stringFlag(flags, "quality-status", { required: true });
   if (testStatus !== "pass" || qualityStatus !== "pass") fail("乐观候选必须同时通过测试和代码质量检查");
@@ -1122,7 +1143,8 @@ function commandOptimisticPromote(flags) {
   if (!entry || entry.status !== "candidate_green") fail(`${id} 没有可提升的 candidate_green 候选`);
   if (state.current_phase !== "repair" || state.active_finding !== id) fail("只能在该 finding 进入 repair 且为 active_finding 时提升");
 
-  eligibleOptimisticFinding(data, id, optimisticPolicy(project));
+  const policy = optimisticPolicy(project);
+  eligibleOptimisticFinding(data, id, policy);
 
   function rejectCandidate(status, reason) {
     entry.status = status;
@@ -1131,7 +1153,7 @@ function commandOptimisticPromote(flags) {
     fail(`${id}: ${reason}（${status}）`);
   }
 
-  if (!optimisticMainClean(project)) fail("主工作树包含源代码用户改动；保留候选，待主工作树干净后重试");
+  if (!projectClean(project, policy.layout)) fail("主工作树包含源代码用户改动；保留候选，待主工作树干净后重试");
   const head = gitOutput(project, ["rev-parse", "HEAD"]);
   if (head !== entry.base_commit) {
     if (!gitCommitIsAncestor(project, entry.base_commit, head)) rejectCandidate("stale", "当前 HEAD 未继承候选基准");
@@ -1201,7 +1223,7 @@ function commandRecordImplementation(flags) {
     fail(`${id}: 缺少 implementation-result.md`);
   }
   const manual = boolFlag(flags.manual, "manual", false);
-  const tests = Array.isArray(flags.test) ? flags.test : flags.test ? [flags.test] : [];
+  const tests = (flags.test || []).map(file => String(file).replace(/\\/g, "/"));
   const reason = stringFlag(flags, "reason", { fallback: null });
   if (["prepared", "blocked", "cannot_fix"].includes(status) && !reason) {
     fail(`${status} 必须提供 --reason`);
@@ -1218,19 +1240,18 @@ function commandRecordImplementation(flags) {
       fail("prepared（用户改动冲突）必须包含 RED 和 Manual Merge Guidance");
     }
   }
+  const layout = testPolicy.readLayout(project);
   for (const testFile of tests) {
-    const normalized = String(testFile).replace(/\\/g, "/");
     if (!inside(project, path.resolve(project, testFile))) fail(`测试文件必须在项目内：${testFile}`);
-    if (!isFormalTestFile(normalized)) fail(`不是正式测试文件：${testFile}`);
-    if (!fs.existsSync(path.resolve(project, testFile))) fail(`测试文件不存在：${testFile}`);
+    if (!isFormalTestFile(testFile, layout)) fail(`不是正式测试文件：${testFile}`);
+    if (!fs.lstatSync(path.resolve(project, testFile), { throwIfNoEntry: false })?.isFile()) fail(`测试文件不存在：${testFile}`);
   }
   if (status === "already_fixed") {
     for (const testFile of tests) {
-      const normalized = String(testFile).replace(/\\/g, "/");
-      if (!gitTracks(project, normalized)) {
+      if (!gitTracks(project, testFile)) {
         fail(`already_fixed 的测试文件必须已提交到 git：${testFile}`);
       }
-      if (!gitFileMatchesHead(project, normalized)) {
+      if (!gitFileMatchesHead(project, testFile)) {
         fail(`already_fixed 的测试内容必须已提交并进入 HEAD：${testFile}`);
       }
     }
@@ -1249,14 +1270,14 @@ function commandRecordImplementation(flags) {
       "show", "--no-renames", "--name-only", "--pretty=format:", "-z", commit,
     ]);
     for (const file of changed) {
-      if (file.startsWith(`${EVIDENCE}/`) || file.startsWith("tests/review/")) {
+      if (isReviewArtifact(file, layout)) {
         fail(`修复 commit 不能包含 ${file}`);
       }
     }
-    for (const testFile of tests.map((file) => String(file).replace(/\\/g, "/"))) {
+    for (const testFile of tests) {
       if (!changed.includes(testFile)) fail(`测试文件不在 commit 中：${testFile}`);
     }
-    if (!hasRepairChange(changed, evidenceDir, manual)) fail("修复 commit 没有源代码改动，纯 Markdown 修复需要 --manual 和 manual-steps.md");
+    if (!hasRepairChange(changed, evidenceDir, manual, tests, layout)) fail("修复 commit 没有源代码改动，纯 Markdown 修复需要 --manual 和 manual-steps.md");
     const greenEvidence = testPolicy.parseImplementationEvidence(
       project,
       path.join(evidenceDir, "implementation-result.md"),
@@ -1267,7 +1288,7 @@ function commandRecordImplementation(flags) {
   }
   finding.implementation_status = status;
   finding.manual = manual;
-  finding.test_files = tests.map((file) => String(file).replace(/\\/g, "/"));
+  finding.test_files = tests;
   finding.commit = status === "fixed" || (status === "already_fixed" && commit !== "none") ? commit : "none";
   const optimistic = optimisticEntry(state, id);
   if (optimistic && optimistic.status === "promote_pending_commit" && status === "fixed") {
@@ -1313,7 +1334,8 @@ function commandRecordVerification(flags) {
     fail(`${id}: 缺少 verification-result.md`);
   }
   const adjacentTests = (flags["adjacent-test"] || []).map((file) => String(file).replace(/\\/g, "/"));
-  testPolicy.validateAdjacentPaths(adjacentTests);
+  const layout = testPolicy.readLayout(project);
+  testPolicy.validateAdjacentPaths(adjacentTests, layout);
   const adjacentReason = stringFlag(flags, "adjacent-reason", { fallback: null });
   const verifiedBy = stringFlag(flags, "verified-by", { fallback: "agent" });
   if (!["agent", "main-agent"].includes(verifiedBy)) {
@@ -1338,21 +1360,28 @@ function commandRecordVerification(flags) {
     if (adjacentTests.length < 2 && !adjacentReason) {
       fail(`${id}: pass 前必须有至少 2 个相邻测试，或用 --adjacent-reason 说明无法生成的理由`);
     }
+    checkLayout(project, layout);
     for (const file of adjacentTests) {
-      if (!isAdjacentTestFile(path.basename(file)) || !testMatchesFinding(file, id)) {
+      if (path.posix.dirname(file) !== layout.root + "/verifications" || !isAdjacentTestFile(path.posix.basename(file), layout, id)) {
         fail(`相邻测试命名非法或不属于 ${id}：${file}`);
       }
-      if (!fs.existsSync(path.resolve(project, file))) fail(`相邻测试不存在：${file}`);
+      if (!fs.lstatSync(path.resolve(project, file), { throwIfNoEntry: false })?.isFile()) fail(`相邻测试不存在：${file}`);
     }
+    // Refuse ambiguous selectors before persisting an irreversible registration.
+    const baseline = testPolicy.parseBaselinePolicy(project);
+    if (baseline.errors.length) fail(baseline.errors.join("; "));
+    testPolicy.expandAdjacentCommand(baseline.policy, [...new Set([
+      ...state.adjacent_registry.map(entry => entry.test_path), ...adjacentTests,
+    ])]);
     const verificationErrors = testPolicy.validateVerificationEvidence(
       project,
       finding,
       config,
       path.join(evidenceDir, "verification-result.md"),
-      testPolicy.gitTree(project, "HEAD")
+      testPolicy.gitTree(project, "HEAD"), { baseline }
     );
     if (verificationErrors.length) fail(verificationErrors.join("; "));
-    if (testPolicy.parseBaselinePolicy(project).policy?.tieringMode === "progressive") {
+    if (baseline.policy.tieringMode === "progressive") {
       const reportFile = path.join(finding.evidence_dir, "verification-result.md").replace(/\\/g, "/");
       const report = testPolicy.parseJsonSection(readText(path.resolve(project, reportFile)), "Reviewctl Verification Evidence", "verification evidence");
       const run = report.value.full_test_suite;
@@ -1489,7 +1518,7 @@ function commandRecordAudit(flags) {
     entry.full_evidence = auditEvidence(project, entry, errors, gitHead(project));
     if (errors.length) fail(errors.join("; "));
   }
-  if (status === "failed" || newIssues > 0) state.last_full_run = null;
+  if (entry.full_evidence?.status !== "pass") state.last_full_run = null;
   state.final_audit.attempts.push(entry);
   state.next_action = status === "complete" && newIssues > 0 ? "advance --to adjudication" : "advance --to report";
   persist(project, config, state, data);
@@ -1542,7 +1571,7 @@ function selectRepair(project, state, data, flags) {
   const match = finding.id.match(FINDING_ID);
   const manual = fs.statSync(path.resolve(project, finding.evidence_dir, "manual-steps.md"), { throwIfNoEntry: false })?.isFile();
   if (!match || (!manual && !hasFormalReproduction(project, match[1], match[2]))) {
-    fail(`${finding.id}: 先把复现测试移到 tests/review/reproductions/，或提供 manual-steps.md`);
+    fail(`${finding.id}: 先把复现测试移到 ${testPolicy.readLayout(project).root}/reproductions/，或提供 manual-steps.md`);
   }
   state.active_finding = finding.id;
   captureStagedBaseline(project, state);
@@ -1560,6 +1589,11 @@ function completeRound(project, state, data) {
   const errors = [];
   const counts = countRoundCandidates(project, entry, data, errors);
   if (errors.length) fail(errors.join("; "));
+  // Reopened work may change HEAD. Retain the earlier run as history, not as the new gate.
+  if (entry.regression_gate && entry.regression_gate.tested_commit !== gitHead(project)) {
+    entry.regression_gate_attempts.push(entry.regression_gate);
+    entry.regression_gate = null;
+  }
   Object.assign(entry, counts);
   entry.status = "completed";
   entry.completed_at = now();
@@ -1580,9 +1614,7 @@ function roundDecisionHint(project, config, state, data) {
   if (state.final_audit.reentry_pending) {
     const audit = lastAudit(state);
     if (!audit || !auditCountSatisfied(data, audit)) return "advance --to adjudication 补齐终审裁决";
-    const accepted = auditFindingsFor(data, audit).some((item) => item.decision === "accepted");
-    if (state.current_round > state.final_audit.reentry_after_round) target = "final_audit";
-    else target = accepted && state.final_audit_attempt < 3 && canTriggerNewRound(state, config) ? "review" : "report";
+    target = auditReentryTarget(state, config, auditFindingsFor(data, audit));
   } else {
     target = earlyConvergence(state, config) || !canTriggerNewRound(state, config) ? "final_audit" : "review";
   }
@@ -1596,7 +1628,9 @@ function roundDecisionHint(project, config, state, data) {
     hints.push(state.last_full_run && state.last_full_run.tested_commit === state.current_head
       ? "确认运行输入未变后优先尝试 record-round-regression --reuse" : "登记本轮 full 回归");
   }
-  if (testPolicy.roundAdjacentPaths(state, state.current_round).length && round?.adjacent_batch?.status !== "pass") {
+  const planned = testPolicy.roundAdjacentPaths(state, state.current_round);
+  if (planned.length && (round?.adjacent_batch?.status !== "pass" || round.adjacent_batch.tested_commit !== state.current_head ||
+      JSON.stringify(round.adjacent_batch.test_paths) !== JSON.stringify(planned))) {
     hints.push("核对本轮相邻批测");
   }
   if (target === "final_audit" && aggregate?.status !== "pass" && testPolicy.adjacentTestPaths(state, project).length) hints.push("核对终审前聚合批测");
@@ -1604,20 +1638,20 @@ function roundDecisionHint(project, config, state, data) {
   return hints.join("，");
 }
 
-function validateDeferredReviews(state, data) {
+function validateDeferredReviews(project, state, data) {
   const errors = [];
   for (const finding of data.findings) {
-    if (finding.decision !== "deferred") continue;
-    const match = String(finding.id).match(FINDING_ID);
-    if (!match || Number(match[1]) >= state.current_round) continue;
+    if (!needsDeferredReview(finding, state.current_round)) continue;
     if (finding.deferred_review_round !== state.current_round) {
       errors.push(`${finding.id}: 更早轮次的 deferred 尚未在 round ${state.current_round} 给出复核结论，运行 record-deferred-review --id ${finding.id} --action include|continue|reject --reason TEXT`);
       continue;
     }
     if (!DEFERRED_REVIEW_ACTIONS.includes(finding.deferred_review_action)) {
       errors.push(`${finding.id}: deferred 复核结论非法`);
-    } else if (finding.deferred_review_action !== "continue") {
-      errors.push(`${finding.id}: deferred 复核结论为 ${finding.deferred_review_action}，但 decision 仍是 deferred`);
+    } else if (DEFERRED_DECISIONS[finding.deferred_review_action] !== finding.decision) {
+      errors.push(`${finding.id}: deferred 复核结论 ${finding.deferred_review_action} 与 decision=${finding.decision} 不一致`);
+    } else if (finding.decision === "rejected" && !hasCounterEvidence(path.resolve(project, finding.evidence_dir))) {
+      errors.push(`${finding.id}: reject 需要 replay-review.md 记录唯一 Status: not-reproduced`);
     }
     if (!finding.deferred_review_reason) {
       errors.push(`${finding.id}: deferred 复核缺少理由`);
@@ -1659,12 +1693,12 @@ function commandAdvance(flags) {
       fail("本轮相邻测试批测未通过；必须先处理失败/阻塞项，不能开始下一轮或终审");
     }
     const roundErrors = [];
-    testPolicy.validateAdjacentBatch(project, round, state, data, roundErrors);
+    testPolicy.validateAdjacentBatch(project, round, state, data, roundErrors, baselinePolicy.policy);
     if (roundErrors.length) fail(`本轮相邻批测证据无效：${roundErrors.join("; ")}`);
     if (target === "final_audit" && testPolicy.adjacentTestPaths(state, project).length) {
       const aggregate = state.final_audit.preflight_batches.find((item) => item.attempt === state.final_audit_attempt + 1);
       const evidenceErrors = [];
-      testPolicy.validateFinalAdjacentBatch(project, state, data, evidenceErrors, state.final_audit_attempt + 1);
+      testPolicy.validateFinalAdjacentBatch(project, state, data, evidenceErrors, state.final_audit_attempt + 1, baselinePolicy.policy);
       if (!aggregate || aggregate.status !== "pass" || evidenceErrors.length) {
         fail(`终审前必须通过全历史相邻测试聚合批测：${evidenceErrors.join("; ") || aggregate?.status || "missing"}`);
       }
@@ -1672,7 +1706,7 @@ function commandAdvance(flags) {
   }
 
   if (from === "adjudication") {
-    const deferredErrors = validateDeferredReviews(state, data);
+    const deferredErrors = validateDeferredReviews(project, state, data);
     if (deferredErrors.length) fail(deferredErrors.join("; "));
   }
 
@@ -1782,9 +1816,7 @@ function commandAdvance(flags) {
       const batchStatus = ["fail", "inconclusive"].includes(regressionStatus)
         ? regressionStatus
         : (["fail", "inconclusive"].includes(aggregate?.status) ? aggregate.status : round.adjacent_batch.status);
-      round.status = "in_progress";
-      round.completed_at = null;
-      state.rounds_consumed = Math.max(0, state.rounds_consumed - 1);
+      reopenCurrentRound(state);
       if (["fail", "inconclusive"].includes(regressionStatus)) {
         round.regression_gate_attempts.push(round.regression_gate);
         round.regression_gate = null;
@@ -1801,6 +1833,7 @@ function commandAdvance(flags) {
       const audit = lastAudit(state);
       if (!audit || audit.status !== "complete") fail("最终审计未完成");
       if (auditCountSatisfied(data, audit)) fail("终审 finding 已全部记录，不需要回到 adjudication");
+      reopenCurrentRound(state);
       event(state, "adjudication", "补记终审 finding 的裁决");
     } else {
       fail("只有相邻测试批测 fail 或待补记终审 finding 时才能进入 adjudication");
@@ -1837,6 +1870,7 @@ function commandAdvance(flags) {
     const audit = lastAudit(state);
     if (!audit || audit.status !== "complete") fail("先运行 reviewctl record-audit");
     if (audit.new_issues <= 0) fail("终审没有新问题，不应回到 adjudication");
+    reopenCurrentRound(state);
     state.final_audit.reentry_pending = true;
     state.final_audit.reentry_after_round = state.current_round;
     event(state, "adjudication", "裁决终审发现的新问题");
@@ -1862,13 +1896,9 @@ function commandAdvance(flags) {
     const audit = lastAudit(state);
     if (!audit || audit.status !== "complete") fail("最终审计未完成");
     assertAuditCount(data, audit, "终审 finding 尚未全部记录");
-    const auditFindings = auditFindingsFor(data, audit);
-    const acceptedAudit = auditFindings.filter((finding) => finding.decision === "accepted");
-    if (
-      acceptedAudit.length > 0 &&
-      state.final_audit_attempt < 3 &&
-      state.rounds_consumed < config.max_rounds
-    ) {
+    const next = auditReentryTarget(state, config, auditFindingsFor(data, audit));
+    if (next === "final_audit") fail("补评已完成，必须先 advance --to final_audit 重新终审");
+    if (next === "review") {
       fail("终审新 accepted finding 修复后必须开新的常规评审轮并重新终审");
     }
     state.final_audit.reentry_pending = false;
@@ -2007,7 +2037,7 @@ function commandFinalize(flags) {
   const reasons = convergenceReasons(state, config, data, target, { ackEmptyCoverage });
   const auditedCommit = lastAudit(state)?.full_evidence?.tested_commit;
   if (auditedCommit && gitCommitIsAncestor(project, auditedCommit) && gitNameOnlyPaths(project,
-      ["diff", "--name-only", "-z", auditedCommit, "HEAD", "--", ".", ":(exclude).review-evidence", ":(exclude)tests/review"]).length) {
+      ["diff", "--name-only", "-z", auditedCommit, "HEAD", "--", ".", ":(exclude).review-evidence"]).length) {
     reasons.push("最终审计后项目提交内容发生变化");
   }
   if (status !== "incomplete" && validation.errors.length) {
@@ -2088,8 +2118,10 @@ function commandRunLogged(flags, positionals) {
     throw error;
   }
   try {
+    const runId = require("node:crypto").randomBytes(16).toString("hex");
     fs.writeSync(fd, prefix + "COMMAND=" + command + "\n");
     if (candidate) fs.writeSync(fd, `${prefix}TREE_HASH=${tree}\nCANDIDATE_REF=${candidateRef}\n`);
+    fs.writeSync(fd, `REVIEWCTL_BEGIN=${runId}\n`);
     console.log("LOG=" + log);
     const spawnOptions = { cwd: project, stdio: ["inherit", fd, fd] };
     let result;
@@ -2105,7 +2137,7 @@ function commandRunLogged(flags, positionals) {
       fs.writeSync(fd, "\nRUN_ERROR=" + reason + "\n");
       fail("运行中断，查看日志：" + log + " (" + reason + ")");
     }
-    fs.writeSync(fd, "\nEXIT_CODE=" + result.status + "\n");
+    fs.writeSync(fd, `\nEXIT_CODE=${result.status}\nREVIEWCTL_END=${runId}\n`);
     console.log("EXIT_CODE=" + result.status + " LOG=" + log);
     process.exitCode = result.status;
   } finally {
@@ -2117,8 +2149,11 @@ function commandGuardCommit(flags) {
   const project = projectRoot(flags);
   const { state, data } = loadAll(project);
   const id = String(stringFlag(flags, "finding", { required: true })).toUpperCase();
-  const tests = Array.isArray(flags.test) ? flags.test : flags.test ? [flags.test] : [];
-  const errors = guardCommit(project, id, tests, data, state, boolFlag(flags.manual, "manual"));
+  const tests = flags.test || [];
+  const manual = boolFlag(flags.manual, "manual");
+  if (state.current_phase !== "repair" || state.active_finding !== id) fail("guard-commit 仅用于 repair 的当前 active_finding");
+  if (!tests.length && !manual) fail("缺少 --test 或 --manual");
+  const errors = guardCommit(project, id, tests, data, state, manual);
   if (errors.length) {
     for (const error of errors) console.error(`ERROR: ${error}`);
     process.exitCode = 1;
@@ -2199,7 +2234,7 @@ function usage() {
   coverage
   finalize --status converged|converged_with_manual_merge|incomplete [--ack-empty-coverage]
   authorize --action NAME --decision authorized|declined [--scope TEXT]
-  guard-commit --finding ID [--test PATH ... | --manual]
+  guard-commit --finding ID (--test PATH ... | --manual)
   render
 
 所有命令都支持 --project DIR。常规轮计数在 advance --to round_decision 时自动生成。

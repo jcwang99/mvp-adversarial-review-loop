@@ -4,7 +4,7 @@
 
 ## 实现代理串行约束
 
-正式修复一次处理一个 `active_finding`。实现代理返回结果后由主代理登记，完成该项验证或处置阻塞后再选下一项。若 baseline 开启 bounded，候选 worktree 的资格、预检与提升按阶段手册 §3.0 处理。
+`<root>` 和文件命名见 baseline [项目测试契约](evidence-structure.md#项目测试契约)。正式修复一次处理一个 `active_finding`。实现代理返回结果后由主代理登记，完成该项验证或处置阻塞后再选下一项。若 baseline 开启 bounded，候选 worktree 的资格、预检与提升按阶段手册 §3.0 处理。
 
 ## 实现代理任务模板
 
@@ -26,7 +26,7 @@
 
 ## 输出约定
 - 完整实现报告写入：.review-evidence/round-[N]/[标准 ID]/implementation-result.md
-- 必要的完整命令输出写入：.review-evidence/round-[N]/[标准 ID]/output.log
+- 完整命令输出按每次执行分别写入 .review-evidence/round-[N]/[标准 ID]/ 下的新日志
 - 返回修复摘要、命令与退出状态摘要、证据路径、提交哈希和未解决问题
 - 不要在回复中粘贴完整日志，不要替其他 finding 改代码
 ```
@@ -36,8 +36,8 @@
 按 `SKILL.md` §1 的表选择 GREEN 和验证门禁。focused 用于复现及修复后的反例；impacted 包含改动目标和传递反向依赖；fast 是 baseline 明确声明的普通风险快速套件。每次 full 保留完整 feature 矩阵、长测清单和原始尺度。
 
 - 提交前运行已声明的代码质量命令，记录 `quality_checks` 及 `fast_suite` 或 `full_suite`。核对测试前后 tree、运行位置、clean 状态、计数、日志与实际提交。fast 的缩放须保留关键断言，记录遗漏语义。机器证据格式见 `evidence-structure.md`。
-- **高风险触发 full**：构建/依赖清单（`Cargo.toml`、`Cargo.lock`、`build.rs`、workspace 配置）、公共 API、共享核心模块、认证/权限、数据 schema/迁移、并发/全局状态、feature flag、序列化、测试基础设施、调度/超时/重试、资源泄漏/长期稳定性，或改动跨多个 package、无法有把握判断影响范围。“测试基础设施”仅指影响多个测试的 harness、配置、fixture、helper 或测试运行器；在普通正式测试文件中新增一个用例不算。
-- Rust：focused 示例 `cargo nextest run -p <crate> -E 'test(<module_or_name>)'` 或 `cargo test -p <crate> --lib <filter>`；impacted = 改动所在 crate + 反向依赖 crate，示例 `cargo nextest run -p <crate> -p <dependent>`（反向依赖可用 `cargo tree -i <crate>` 或 `cargo metadata` 计算）；full 示例 `cargo nextest run --workspace --all-targets` 加 `cargo test --workspace --doc`。`cargo test <filter>` 仍会编译当前 package/workspace 默认成员的所有测试目标，缩小编译范围要用 `-p`、`--lib`、`--test` 或 `cargo nextest` 的 package/target 选择。
+- **高风险触发 full**：构建/依赖清单（含锁文件、构建脚本和 workspace 配置）、公共 API、共享核心模块、认证/权限、数据 schema/迁移、并发/全局状态、feature flag、序列化、测试基础设施、调度/超时/重试、资源泄漏/长期稳定性，或改动跨多个 package、无法有把握判断影响范围。“测试基础设施”仅指影响多个测试的 harness、配置、fixture、helper 或测试运行器；在普通正式测试文件中新增一个用例不算。
+- 聚焦命令按项目原生选择器限定模块、包、目标或用例。用构建图核实反向依赖闭包，无法判断时按高风险处理。
 
 ### 实现状态与 full 义务
 
@@ -51,7 +51,7 @@
 ## RED-GREEN 循环与正式回归测试
 
 1. **RED**：读取当前 `git status --short`，确认没有新的外部写入。
-   - **读取临时测试文件**：检查 `tests/review/reproductions/r{round}_f{num}_{slug}{suffix}` 目录（由主代理在 adjudication 阶段从 candidates/ 移动而来）
+   - **读取临时测试文件**：检查 `<root>/reproductions/` 目录（由主代理在 adjudication 阶段从 candidates/ 移动而来）
    - 如果存在可运行的 reproduction 代码，直接运行验证问题存在；若是经批准的手工 finding，执行 `manual-steps.md` 并记录结果
    
    - **将复现测试合入项目正式测试套件**：
@@ -63,7 +63,7 @@
        - 调整导入路径、fixture 路径、断言库以符合项目风格
        - 在测试用例中添加注释标注 finding ID（如 `// R1-F001-SEC`、`# R1-F001-SEC`）
        - 合并到现有 describe/suite 块，或创建新的测试分组
-     - 临时文件 `tests/review/reproductions/r{round}_f{num}_{slug}{suffix}` **保留不删除**（供 verification 阶段使用）
+     - `<root>/reproductions/` 中的临时文件 **保留不删除**（供 verification 阶段使用）
    
    - **运行正式回归测试**：
      - 运行正式测试文件中的 finding 回归测试
@@ -162,7 +162,7 @@ git diff --cached
 
 纯 Markdown 修复经确认无法自动化时，`guard-commit --finding ID --manual` 与 `record-implementation --id ID --status fixed --commit SHA --manual` 配套使用。保留非空 `manual-steps.md`，在实现报告 `## Manual` 记录修复前后观察。照常提交 GREEN、质量证据并由独立验证者复测。
 
-`guard-commit` 会拒绝暂存 `.review-evidence/` 或 `tests/review/`，并检查 finding 的 `implementation-result.md`、测试路径和源代码改动。检查秘密、凭据、生成物、日志和大文件没有被暂存。提交信息应包含 finding ID，推荐格式：
+`guard-commit` 会拒绝暂存 `.review-evidence/` 或 `<root>/`，并检查 finding 的 `implementation-result.md`、测试路径和源代码改动。检查秘密、凭据、生成物、日志和大文件没有被暂存。提交信息应包含 finding ID，推荐格式：
 
 ```text
 fix(review): [ID] concise behavior being corrected
@@ -173,8 +173,8 @@ fix(review): [ID] concise behavior being corrected
 2. **项目正式测试文件的修改**（已合并 reproduction 测试用例）；若手工 finding 确认无法自动化，使用 `record-implementation --manual`，提交记录中说明原因、引用 manual-steps.md 路径，并列出已尝试的相邻可测路径（如有）
 3. 必要的配置或依赖更新
 
-**tests/review/ 临时目录不提交到本次修复 commit**：
-- 临时测试文件（`tests/review/reproductions/`）保留在工作区，供 verification 阶段使用
+**临时目录 `<root>/` 不提交到本次修复 commit**：
+- 临时测试文件（`<root>/reproductions/`）保留在工作区，供 verification 阶段使用
 - 修复 commit 只包含对应实现、文档及正式测试的修改
 - 收尾按阶段手册 §7.3 清理，保留仍被引用的测试及数据
 
@@ -195,8 +195,8 @@ fix(review): [ID] concise behavior being corrected
 
 - RED 阶段失败证据与原始反例一致。
 - **复现测试已复制到项目正式测试文件**；手工 finding 已添加可行的自动化回归测试，或使用 `--manual` 记录无法自动化的理由、已尝试的相邻可测路径、以及修复前后手工执行证据。
-- 修复最小、可读、符合现有契约，且正式测试锁定回归；无法自动化的手工 finding 有明确理由和修复后复测证据。验证阶段产生的相邻测试留在 `tests/review/verifications/`，在轮末批量执行；批测发现的缺陷转为正式 finding 后，其修复回归测试才进入正式测试套件。
+- 修复最小、可读、符合现有契约，且正式测试锁定回归；无法自动化的手工 finding 有明确理由和修复后复测证据。验证阶段产生的相邻测试留在 `<root>/verifications/`，在轮末批量执行；批测发现的缺陷转为正式 finding 后，其修复回归测试才进入正式测试套件。
 - focused 和 GREEN 门禁的实际结果已记录；GREEN 证据包含命令、退出码、tree hash、workspace clean/run location、测试计数（total/passed/failed/skipped）和日志；失败/跳过没有被隐藏。progressive 的轮末门禁由主代理在 round_decision 单独验收。
 - **提交只包含当前 finding 相关改动**，`git diff --check` 通过，用户改动未被覆盖。
 - commit、测试、反例和 finding ID 已通过 `reviewctl` 写入 `findings.json` / `state.json`。
-- **临时文件 `tests/review/reproductions/` 保留在工作区**（不提交，供 verification 使用）。
+- **临时文件 `<root>/reproductions/` 保留在工作区**（不提交，供 verification 使用）。
