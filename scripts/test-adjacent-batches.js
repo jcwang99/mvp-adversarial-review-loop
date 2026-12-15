@@ -111,7 +111,10 @@ test("an exhausted audit validates the preflight against its own commit and sele
   const state = p.readState();
   const data = p.readData();
   state.current_phase = "report";
-  const audit = { attempt: 1, full_evidence: { tested_commit: p.git("rev-parse", "HEAD") } };
+  state.final_audit_attempt = 1;
+  state.final_audit.started_paths = run.test_paths;
+  state.final_audit.started_head = p.git("rev-parse", "HEAD");
+  const audit = { attempt: 1, round: 2, full_evidence: { tested_commit: state.final_audit.started_head } };
   state.final_audit.attempts = [audit];
   data.findings.push({ source: "final-audit", audit_attempt: 1, decision: "accepted" });
   state.adjacent_registry.push({ test_path: "tests/review/verifications/r2_f002_new_adjacent.test.js", round: 2, finding_id: "R2-F002-FUNC" });
@@ -119,7 +122,7 @@ test("an exhausted audit validates the preflight against its own commit and sele
   const errors = [];
   policy.validateFinalAdjacentBatch(p.root, state, data, errors, 1);
   assert.deepEqual(errors, []);
-  audit.full_evidence.tested_commit = p.git("rev-parse", "HEAD");
+  state.final_audit.started_head = p.git("rev-parse", "HEAD");
   policy.validateFinalAdjacentBatch(p.root, state, data, errors, 1);
   assert.match(errors.join(" "), /审计提交/);
 });
@@ -285,6 +288,23 @@ test("verified promotion excludes only its original test from aggregate, retaini
   p.git("add", "tests/formal.test.js"); p.git("commit", "-qm", "drop formal assertion");
   assert.ok(p.plan("all").test_paths.includes(testPath));
   assert.match(p.errors(), /test_paths/);
+  // An already started audit must still check its original selection, even on failure.
+  const archived = p.readState();
+  archived.current_phase = "final_audit";
+  archived.final_audit_attempt = 1;
+  archived.final_audit.started_head = archived.final_audit.preflight_batches[0].tested_commit;
+  archived.final_audit.started_paths = planned.test_paths;
+  archived.final_audit.attempts = [{ attempt: 1, round: 2, status: "failed" }];
+  const errors = [];
+  policy.validateFinalAdjacentBatch(p.root, archived, data, errors, 1);
+  assert.deepEqual(errors, []);
+  archived.final_audit.preflight_batches = [];
+  policy.validateFinalAdjacentBatch(p.root, archived, data, errors, 1);
+  assert.match(errors.join(" "), /缺少终审前/);
+  archived.final_audit.started_paths = [];
+  const empty = [];
+  policy.validateFinalAdjacentBatch(p.root, archived, data, empty, 1);
+  assert.deepEqual(empty, []);
   p.record(p.execute("all"));
   assert.equal(p.errors(), "");
   assert.equal(p.readState().adjacent_promotions.length, 1);

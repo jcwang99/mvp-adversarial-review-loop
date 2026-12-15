@@ -353,8 +353,7 @@ function validateReplayEvidence(project, evidenceDir, label, errors, expectedSta
   }
 }
 
-// A later committed, content-identical rename preserves the original evidence.
-// Only pay for rename detection when a verified test disappears.
+// Follow each move separately so later edits cannot hide a pure rename or undo a deletion.
 function renamedTest(project, finding, file, layout, git) {
   if (finding.verification !== "pass") return false;
   const report = path.join(project, finding.evidence_dir, "verification-result.md");
@@ -362,13 +361,19 @@ function renamedTest(project, finding, file, layout, git) {
   const evidence = testPolicy.parseJsonSection(fs.readFileSync(report, "utf8"), "Reviewctl Verification Evidence", "verification").value;
   const commit = (evidence?.full_test_suite || evidence?.regression)?.tested_commit;
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit) || !git.inHistory(commit)) return false;
-  const changes = gitNameOnlyPaths(project, ["diff", "--find-renames=100%", "--diff-filter=R", "--name-status", "-z", commit, "HEAD", "--"]);
-  for (let i = 0; i < changes.length; i += 3) {
-    const target = changes[i + 2];
-    if (changes[i] === "R100" && changes[i + 1] === file && isFormalTestFile(target, layout) &&
-        fs.lstatSync(path.join(project, target), { throwIfNoEntry: false })?.isFile()) return true;
+  const changes = gitNameOnlyPaths(project, ["log", "--first-parent", "--reverse", "--format=",
+    "--find-renames=100%", "--diff-filter=DRT", "--name-status", "-z", commit + "..HEAD", "--"]);
+  let current = file;
+  for (let i = 0; i < changes.length;) {
+    const status = changes[i++];
+    const source = changes[i++];
+    const target = status.startsWith("R") ? changes[i++] : null;
+    if (source !== current) continue;
+    if (status !== "R100" || !isFormalTestFile(target, layout)) return false;
+    current = target;
   }
-  return false;
+  return current !== file && gitTracks(project, current) &&
+    fs.lstatSync(path.join(project, current), { throwIfNoEntry: false })?.isFile();
 }
 
 function validateFindingFiles(project, finding, errors, state, layout = testPolicy.readLayout(project), git = commitChecks(project)) {
@@ -970,7 +975,8 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
 }
 
 function hasRepairChange(files, evidenceDir, manual, tests = [], layout) {
-  const changes = files.filter(file => !/^(?:tests?|\.review-evidence)\//.test(file) &&
+  const changes = files.filter(file => !isReviewArtifact(file, layout) &&
+    (!/^tests?\//.test(file) || /\.md$/i.test(file)) &&
     (!tests.includes(file) || canContainInlineTests(file, layout)));
   if (changes.some((file) => !/\.md$/i.test(file))) return true;
   if (!changes.length || !manual || !evidenceDir) return false;

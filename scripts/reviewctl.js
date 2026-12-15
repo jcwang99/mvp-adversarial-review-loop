@@ -594,7 +594,7 @@ function commandPromoteAdjacentTest(flags) {
   const entry = state.adjacent_registry.find((item) => item.test_path === test);
   if (!entry || roundEntry(state, entry.round)?.adjacent_batch?.status !== "pass") fail("只能升级已通过轮末批测的已登记相邻测试");
   checkAdjacentFiles(project, [test], testPolicy.readLayout(project));
-  if (state.adjacent_promotions.some((item) => item.test_path === test)) fail("该相邻测试已经升级");
+  if (state.adjacent_promotions.some((item) => item.test_path === test && !item.invalidated_at)) fail("该相邻测试已经升级");
   if (!target || target.verification !== "pass" || !(target.test_files || []).includes(formal)) fail("目标必须是已验证 finding 的正式回归测试");
   if (!gitFileMatchesHead(project, formal)) fail("正式回归测试必须已提交并匹配 HEAD");
   state.adjacent_promotions.push({
@@ -903,6 +903,9 @@ function commandRecordFinding(flags, { reuseDeferredReplay = false } = {}) {
     if ((finding.audit_attempt || null) !== (source === "final-audit" ? auditAttempt : null)) {
       fail(`${id}: 已存在 finding 的 audit_attempt 不能改变`);
     }
+    for (const promotion of state.adjacent_promotions) {
+      if (promotion.finding_id === id && !promotion.invalidated_at) promotion.invalidated_at = now();
+    }
     finding.verification = "pending";
     finding.implementation_status = "none";
     finding.manual = false;
@@ -1111,17 +1114,20 @@ function commandOptimisticRecord(flags) {
   if (!changed.length || changed.some((file) => isReviewArtifact(file, policy.layout))) fail("候选补丁包含禁止文件或没有改动");
   const testStatus = stringFlag(flags, "test-status", { required: true });
   const qualityStatus = stringFlag(flags, "quality-status", { required: true });
-  if (testStatus !== "pass" || qualityStatus !== "pass") fail("乐观候选必须同时通过测试和代码质量检查");
+  if (testStatus !== "pass") fail("乐观候选必须通过测试");
+  if (qualityStatus !== policy.qualityResult) fail(`代码质量检查必须与 baseline 一致，请使用 --quality-status ${policy.qualityResult}`);
   const testLog = stringFlag(flags, "test-log", { required: true });
-  const qualityLog = stringFlag(flags, "quality-log", { required: true });
   if (!Number.isSafeInteger(entry.attempt) || entry.attempt < 1) fail("乐观候选 attempt 非法");
   const optimisticEvidenceDir = path.join(project, EVIDENCE, "optimistic", id, `attempt-${entry.attempt}`);
   const candidateTree = gitOutput(entry.worktree, ["rev-parse", `${candidate}^{tree}`]);
   const testCommand = { progressive: policy.fastCommand, default: policy.impactedCommand, "full-everywhere": policy.fullCommand }[policy.tieringMode];
-  const logs = [
-    ["test.log", testLog, "", testCommand],
-    ["quality.log", qualityLog, "QUALITY_", policy.qualityCommand],
-  ];
+  const logs = [["test.log", testLog, "", testCommand]];
+  if (policy.qualityResult === "not_applicable") {
+    if (flags["quality-log"] !== undefined) fail("质量检查不适用时不能传 --quality-log");
+  } else {
+    const qualityLog = stringFlag(flags, "quality-log", { required: true });
+    logs.push(["quality.log", qualityLog, "QUALITY_", policy.qualityCommand]);
+  }
   for (const [, log, prefix, command] of logs) {
     const file = path.resolve(entry.worktree, log);
     if (!fs.existsSync(file)) fail(`候选日志不存在：${log}`);
@@ -1147,7 +1153,7 @@ function commandOptimisticRecord(flags) {
   entry.touched_files = changed;
   entry.test_status = testStatus;
   entry.quality_status = qualityStatus;
-  [entry.test_log, entry.quality_log] = copiedLogs;
+  [entry.test_log, entry.quality_log = null] = copiedLogs;
   entry.log_sources = logs.map(([, log]) => path.resolve(entry.worktree, log));
   entry.status = "candidate_green";
   entry.updated_at = now();
@@ -1751,13 +1757,11 @@ function commandAdvance(flags) {
     const roundErrors = [];
     testPolicy.validateAdjacentBatch(project, round, state, data, roundErrors, baselinePolicy.policy);
     if (roundErrors.length) fail(`本轮相邻批测证据无效：${roundErrors.join("; ")}`);
-    if (target === "final_audit" && testPolicy.adjacentTestPaths(state, project).length) {
-      const aggregate = state.final_audit.preflight_batches.find((item) => item.attempt === state.final_audit_attempt + 1);
+    if (target === "final_audit") {
       const evidenceErrors = [];
-      testPolicy.validateFinalAdjacentBatch(project, state, data, evidenceErrors, state.final_audit_attempt + 1, baselinePolicy.policy);
-      if (!aggregate || aggregate.status !== "pass" || evidenceErrors.length) {
-        fail(`终审前必须通过全历史相邻测试聚合批测：${evidenceErrors.join("; ") || aggregate?.status || "missing"}`);
-      }
+      state.final_audit.started_paths = testPolicy.validateFinalAdjacentBatch(
+        project, state, data, evidenceErrors, state.final_audit_attempt + 1, baselinePolicy.policy);
+      if (evidenceErrors.length) fail(`终审前必须通过全历史相邻测试聚合批测：${evidenceErrors.join("; ")}`);
     }
   }
 
@@ -2299,6 +2303,7 @@ function usage() {
   record-implementation --id ID --status fixed --commit SHA --test PATH
   optimistic-start --id ID --worktree PATH --risk-assessment normal
   optimistic-record --id ID --candidate-commit SHA --test-status pass --quality-status pass --test-log PATH --quality-log PATH
+    仅当 baseline 质量检查为 not_applicable 时，须用 --quality-status not_applicable 并省略 --quality-log
   optimistic-promote --id ID
   optimistic-discard --id ID
   record-verification --id ID --status pass [--adjacent-test PATH ...] [--verified-by agent|main-agent]

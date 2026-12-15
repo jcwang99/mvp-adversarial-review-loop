@@ -324,6 +324,33 @@ recordCandidate(second, otherWorktree);
 git(project, ["checkout", "--detach", "-q", "HEAD~1"]);
 assertRejected("stale");
 
+// Only a baseline without an applicable quality check permits a test-only candidate.
+start(second, otherWorktree);
+commitFile(otherWorktree, "no-quality.js", "module.exports = 5;\n");
+const testOnlyLog = ".review-evidence/test-only.log";
+run(otherWorktree, ["run-logged", "--candidate", "--command", "node test.js --impacted", "--log", testOnlyLog]);
+const testOnlyCommit = git(otherWorktree, ["rev-parse", "HEAD"]);
+const recordTestOnly = (quality, test = "pass", ...args) => run(project, ["optimistic-record", "--id", second,
+  "--candidate-commit", testOnlyCommit, "--test-status", test, "--test-log", testOnlyLog, "--quality-status", quality, ...args]);
+assert.throws(() => recordTestOnly("pass"), /缺少 --quality-log/);
+assert.throws(() => recordTestOnly("not_applicable"), /--quality-status pass/);
+write(project, ".review-evidence/baseline.md", baseline
+  .replace("Code quality command: node --check src.js", "Code quality command: not_applicable: no applicable tool")
+  .replace("Baseline code quality result: pass", "Baseline code quality result: not_applicable")
+  .replace("Baseline code quality log: .review-evidence/baseline-quality.log", "Baseline code quality log: not_applicable"));
+assert.throws(() => recordTestOnly("pass"), /--quality-status not_applicable/);
+assert.throws(() => recordTestOnly("not_applicable", "pass", "--quality-log", testOnlyLog), /不能传 --quality-log/);
+assert.throws(() => recordTestOnly("not_applicable", "fail"), /必须通过测试/);
+recordTestOnly("not_applicable");
+const testOnlyEntry = entry(second);
+assert.equal(testOnlyEntry.status, "candidate_green");
+assert.equal(testOnlyEntry.quality_status, "not_applicable");
+assert.equal(testOnlyEntry.quality_log, null);
+assert.deepEqual(testOnlyEntry.log_sources, [path.resolve(otherWorktree, testOnlyLog)]);
+assert.deepEqual(fs.readFileSync(path.join(project, testOnlyEntry.test_log)), fs.readFileSync(path.join(otherWorktree, testOnlyLog)));
+discard(second);
+write(project, ".review-evidence/baseline.md", baseline);
+
 // A different repository can occupy the same path with the same ref and SHA.
 start(second, otherWorktree);
 const replacement = entry(second);

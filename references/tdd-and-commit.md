@@ -158,7 +158,7 @@ git diff --cached --stat
 git diff --cached
 ```
 
-纯 Markdown 修复经确认无法自动化时，`guard-commit --finding ID --manual` 与 `record-implementation --id ID --status fixed --commit SHA --manual` 配套使用。保留非空 `manual-steps.md`，在实现报告 `## Manual` 记录修复前后观察。照常提交 GREEN、质量证据并由独立验证者复测。
+纯 Markdown 修复（含 `test/`、`tests/` 下的文档）经确认无法自动化时，`guard-commit --finding ID --manual` 与 `record-implementation --id ID --status fixed --commit SHA --manual` 配套使用。保留非空 `manual-steps.md`，在实现报告 `## Manual` 记录修复前后观察。照常提交 GREEN、质量证据并由独立验证者复测。
 
 `guard-commit` 会拒绝暂存 `.review-evidence/` 或 `<root>/`，并检查 finding 的 `implementation-result.md`、测试路径和源代码改动。检查秘密、凭据、生成物、日志和大文件没有被暂存。提交信息应包含 finding ID，推荐格式：
 
@@ -193,7 +193,7 @@ fix(review): [ID] concise behavior being corrected
 
 - RED 阶段失败证据与原始反例一致。
 - **复现测试已复制到项目正式测试文件**；手工 finding 已添加可行的自动化回归测试，或使用 `--manual` 记录无法自动化的理由、已尝试的相邻可测路径、以及修复前后手工执行证据。
-- 修复最小、可读、符合现有契约，且正式测试锁定回归；无法自动化的手工 finding 有明确理由和修复后复测证据。正式测试通过验证后如需改名，单独提交纯改名，保留原始报告和路径。CLI 只识别 Git 判定为内容完全相同且新路径仍是正式测试的改名。验证阶段产生的相邻测试留在 `<root>/verifications/`，在轮末批量执行；批测发现的缺陷转为正式 finding 后，其修复回归测试才进入正式测试套件。
+- 修复最小、可读、符合现有契约，且正式测试锁定回归；无法自动化的手工 finding 有明确理由和修复后复测证据。正式测试通过验证后如需改名，单独提交纯改名，保留原始报告和路径。CLI 沿 Git 第一父链逐次核对改名，每次都须为 `R100`，新路径仍须是正式测试。后续提交可追加用例。删除后重建或改名时同时改写内容均无法延续原验证记录。验证阶段产生的相邻测试留在 `<root>/verifications/`，在轮末批量执行；批测发现的缺陷转为正式 finding 后，其修复回归测试才进入正式测试套件。
 - focused 和 GREEN 门禁的实际结果已记录；GREEN 证据包含命令、退出码、tree hash、workspace clean/run location、测试计数（total/passed/failed/skipped）和日志；失败/跳过没有被隐藏。progressive 的轮末门禁由主代理在 round_decision 单独验收。
 - **提交只包含当前 finding 相关改动**，`git diff --check` 通过，用户改动未被覆盖。
 - commit、测试、反例和 finding ID 已通过 `reviewctl` 写入 `findings.json` / `state.json`。

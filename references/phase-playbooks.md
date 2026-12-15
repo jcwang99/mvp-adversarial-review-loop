@@ -225,11 +225,11 @@ reviewctl optimistic-start --id ID --worktree <仓库外路径> --risk-assessmen
 reviewctl optimistic-record --id ID --candidate-commit SHA --test-status pass --quality-status pass --test-log PATH --quality-log PATH
 ```
 
-候选预检在 `progressive` 模式下运行 fast，在 `default` 下运行 impacted，在 `full-everywhere` 下运行 full。先提交候选，在分配的 worktree 根目录和分支上用 `run-logged --candidate` 运行，质量检查另加 `--quality`。两份日志分别使用新路径，优先保存在候选 worktree 外，或放在该 worktree 中已被 Git 忽略的 `.review-evidence/` 下。运行前后须无暂存或未暂存改动、无额外未跟踪源码，分支和 HEAD 不变。预检中途切换分支、修改文件或移动 HEAD 时，保留失败日志，核对后另选路径重跑。
+候选预检在 `progressive` 模式下运行 fast，在 `default` 下运行 impacted，在 `full-everywhere` 下运行 full。先提交候选，在分配的 worktree 根目录和分支上用 `run-logged --candidate` 运行，适用的质量检查另加 `--quality`。只有 baseline 的质量检查为 `not_applicable` 时，省略质量预检和 `--quality-log`，登记 `--quality-status not_applicable`。每份日志使用新路径，优先保存在候选 worktree 外，或放在该 worktree 中已被 Git 忽略的 `.review-evidence/` 下。运行前后须无暂存或未暂存改动、无额外未跟踪源码，分支和 HEAD 不变。预检中途切换分支、修改文件或移动 HEAD 时，保留失败日志，核对后另选路径重跑。
 
 候选预检前后、登记、提升和清理时，CLI 只读检查候选索引。即使 `git status` 为空，发现 `assume-unchanged` 或 `skip-worktree` 标记也会停止并保留现场。用 `git ls-files -v` 核对小写字母或 `S` 开头的条目，先保留本地改动。稀疏检出需保留这些标记时，改用完整检出的候选工作树。
 
-登记和提升时 CLI 核对实际仓库、worktree、分支、HEAD 和工作区。登记时还会核对两份日志中的 worktree、分支、完整提交 SHA、tree、命令和退出码，再归档到 `.review-evidence/optimistic/<finding>/attempt-<N>/`。旧日志缺少提交或 worktree 标记时须重新预检。归档中断可用同一份原始日志重试。重开会递增 `attempt` 并清空当前日志引用。查看预检结果时取当前记录的 `test_log` 和 `quality_log`。
+登记和提升时 CLI 核对实际仓库、worktree、分支、HEAD 和工作区。登记时还会核对预检日志中的 worktree、分支、完整提交 SHA、tree、命令和退出码，再归档到 `.review-evidence/optimistic/<finding>/attempt-<N>/`。旧日志缺少提交或 worktree 标记时须重新预检。归档中断可用同一份原始日志重试。重开会递增 `attempt` 并清空当前日志引用。查看预检结果时取当前记录的 `test_log` 和 `quality_log`。
 
 轮到该 finding 成为 `repair` 的 `active_finding` 时，若主 HEAD 已前进，先在新 HEAD 重放 focused 反例（手工项依原步骤）并复核风险。若反例已通过，按 §3.1 核实 `already_fixed`。风险升高时走正式修复。仍属普通风险且 RED 时运行以下命令。
 
@@ -311,7 +311,7 @@ reviewctl optimistic-promote --id ID
 1. **每轮末尾**：`reviewctl adjacent-plan --scope round` 仅选择在本轮 verification 登记的测试。按输出运行后，用 `record-adjacent-batch --status ... --command ... --exit-status ... --tree-hash ... --tested-commit ... --log ... --test-count ... --failed-count ...` 登记。本轮没有测试则跳过。finding 源自更早轮次但本轮才完成验证时，测试计入本轮。
 2. **每次终审前**：`reviewctl adjacent-plan --scope all` 合并历史登记清单，按本节第 4 条核对已登记的升级；无剩余路径时不要求聚合批测。否则在当前 HEAD 对应的代码状态上执行，并用 `record-final-adjacent-batch --attempt K` 加同样的证据参数登记，`K = final_audit_attempt + 1`。记录后 HEAD、路径或测试内容改变时，须重新运行；已有轮末通过记录不能替代本次聚合。代码状态、测试内容和日志真实性由主代理对照原始运行核实。
 3. **失败或阻塞**：失败附 `--failed-finding ID`（失败用例原所属 finding，可跨轮），阻塞附 `--reason`。聚合未通过不能进入终审；`advance --to adjudication` 可重开当前轮，回到 adjudication 后用 `new-inbox` 为本轮已登记角色补建独立目录，保留失败场景的交接，按独立复现、裁决、TDD、验证处理，重新关轮时自动结算。重跑沿用尚未启动的审计 attempt，但用新的日志路径；脚本将旧记录归档为 `adjacent-batch-attempt-N.md`，原始日志不得覆盖。重新判断轮次条件；批测本身不消耗新常规轮或终审次数。
-4. **升级正式测试**：缺陷处理完成、本轮批测通过后，运行 `promote-adjacent-test --test <原相邻路径> --finding <已验证缺陷 ID> --formal-test <已提交正式测试> --reason <覆盖对应关系>`。主代理核对正式用例保留了原断言；登记保存源测试哈希、正式测试路径、提交和哈希。每次生成全历史计划时，只有正式文件在工作树、暂存区均与当前 HEAD 一致，且 HEAD 中的文件内容 SHA-256 仍等于升级登记值，才从聚合中排除原相邻测试。正式文件被修改、删除，或无法与 HEAD 核对时，`adjacent-plan --scope all` 会自动选回原测试。保留原文件及其 fixture，按当次计划执行。
+4. **升级正式测试**：缺陷处理完成、本轮批测通过后，运行 `promote-adjacent-test --test <原相邻路径> --finding <已验证缺陷 ID> --formal-test <已提交正式测试> --reason <覆盖对应关系>`。主代理核对正式用例保留了原断言；登记保存源测试哈希、正式测试路径、提交和哈希。每次生成全历史计划时，只有正式文件在工作树、暂存区均与当前 HEAD 一致，且 HEAD 中的文件内容 SHA-256 仍等于升级登记值，才从聚合中排除原相邻测试。正式文件被修改、删除，或无法与 HEAD 核对时，`adjacent-plan --scope all` 会自动选回原测试。正式测试所属 finding 重新裁决时，旧升级记录保留并失效。重新验证通过后可再次升级。保留原文件及其 fixture，按当次计划执行。
 
 相邻测试登记历史不会随 finding 重裁决清空。已完成轮次的测试文件及其依赖 fixture 必须保留到流程结束；重验新增用例使用新的文件名，不覆盖历史测试。不得通过删除文件或取消登记缩小聚合范围。
 
@@ -337,7 +337,7 @@ reviewctl optimistic-promote --id ID
 ### 6.2 第二阶段：定向复核
 
 - 第一阶段保存后，提供所有 accepted finding、未结的范围内 needs-evidence P0/P1、原始证据路径、修复测试路径和提交。
-- 在进入终审时记录的 `final_audit.started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。
+- 终审开始时 CLI 保存当次聚合路径 `final_audit.started_paths`（含空计划）和被审提交 `started_head`。之后的正式测试改动只影响下次计划。在本次 `started_head` 独立运行一次 baseline full、构建和适用静态检查。长测使用基线清单及原始尺度。若中途 HEAD 变化，保留用户改动，不混用两次提交的证据，无法完成本次审计时登记 `failed`。
 - 若本次终审已登记 `complete`，随后用户执行 `git commit --amend` 使终审提交脱离当前 HEAD 历史，保留原登记、证据和未裁决的 inbox 候选，在最终报告列明未裁决项。即使已经回到裁决、修复、验证或补评阶段，也用 `advance --to report` 保留进度，仅可 `finalize --status incomplete`。tree 未变也不能收敛。
 - 上述收尾场景和本次已登记 `failed` 的场景允许轮末 full、轮末相邻批测和终审前聚合批测引用脱离当前 HEAD 历史的 `started_head`。原提交必须存在且 tree 与各项记录一致。修复提交及其他历史证据仍须在当前 HEAD 历史中。
 - 要求逐项复核修复有效性、回归、测试覆盖、遗留风险。

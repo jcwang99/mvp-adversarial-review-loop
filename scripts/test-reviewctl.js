@@ -1136,6 +1136,67 @@ test("prior-round deferred can be rejected with counter-evidence", () => {
   assert.equal(data.findings[0].deferred_review_round, 2);
 });
 
+test("re-adjudication retires an adjacent promotion until explicitly promoted again", () => {
+  const project = makeProject();
+  const id = "R1-F001-FUNC";
+  const formal = "tests/fix.test.js";
+  const adjacent = "tests/review/verifications/r1_f001_func_adjacent_edge.test.js";
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  const plan = () => JSON.parse(run(project, ["adjacent-plan", "--scope", "all"])).test_paths;
+  const promotions = () => JSON.parse(run(project, ["status", "--json"])).state.adjacent_promotions;
+  const promote = ["promote-adjacent-test", "--test", adjacent, "--finding", id, "--formal-test", formal,
+    "--reason", "The formal test covers the same boundary"];
+  write(project, formal, "require('node:test')('empty input', () => require('node:assert/strict').equal(''.trim(), ''));\n");
+  git("add", formal);
+  git("commit", "-qm", "existing regression");
+  init(project);
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_func" });
+  const verify = (...tests) => {
+    run(project, ["advance", "--to", "repair"]);
+    write(project, evidence + "/implementation-result.md", "## RED\nAlready fixed\n## GREEN\nVerified in HEAD\n");
+    run(project, ["record-implementation", "--id", id, "--status", "already_fixed", "--commit", git("rev-parse", "HEAD"), "--test", formal]);
+    run(project, ["advance", "--to", "verification"]);
+    write(project, evidence + "/verification-result.md", "**Final Verdict**: pass\n");
+    run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-reason", "One boundary case", ...tests]);
+    run(project, ["advance", "--to", "round_decision"]);
+  };
+  write(project, adjacent, fs.readFileSync(path.join(project, formal)));
+  verify("--adjacent-test", adjacent);
+  const { command } = JSON.parse(run(project, ["adjacent-plan", "--scope", "round"]));
+  const log = ".review-evidence/round-1/adjacent.log";
+  run(project, ["run-logged", "--command", command, "--log", log]);
+  run(project, ["record-adjacent-batch", "--status", "pass", "--command", command, "--exit-status", "0",
+    "--tree-hash", git("rev-parse", "HEAD^{tree}"), "--tested-commit", git("rev-parse", "HEAD"),
+    "--log", log, "--test-count", "1", "--failed-count", "0"]);
+  run(project, promote);
+  const [original] = promotions();
+  assert.deepEqual(plan(), []);
+
+  startAdjudication(project, 2);
+  run(project, ["record-finding", "--id", id, "--role", "FUNC", "--original-id", "FUNC-001", "--severity", "P2",
+    "--decision", "accepted", "--reproduced", "true", "--reproduction-status", "reproduced", "--change-origin", "pre-existing"]);
+  run(project, ["validate"]);
+  assert.deepEqual(plan(), [adjacent]);
+  verify();
+  assert.deepEqual(plan(), [adjacent]);
+  run(project, promote);
+  assert.deepEqual(plan(), []);
+  const history = promotions();
+  assert.equal(history.length, 2);
+  const { invalidated_at, ...retained } = history[0];
+  assert.ok(invalidated_at);
+  assert.deepEqual(retained, original);
+  assert.match(String(run(project, promote, { expectFail: true }).stderr), /已经升级/);
+  run(project, ["validate"]);
+  run(project, ["advance", "--to", "final_audit"]);
+  fs.appendFileSync(path.join(project, formal), "// user adds a new case\n");
+  git("commit", "-qm", "extend the formal test during audit", "--", formal);
+  run(project, ["record-audit", "--attempt", "1", "--status", "failed", "--new-issues", "0", "--auditor", "audit"]);
+  run(project, ["advance", "--to", "report"]);
+  run(project, ["finalize", "--status", "converged"], { expectFail: true });
+  run(project, ["finalize", "--status", "incomplete"]);
+});
+
 test("full happy path reaches converged", () => {
   const project = makeProject();
   init(project, 2);
@@ -1281,10 +1342,33 @@ test("full happy path reaches converged", () => {
   run(project, ["advance", "--to", "adjudication"]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"))).final_audit_attempt, 0);
   run(project, ["advance", "--to", "round_decision"]);
-  // A committed pure rename preserves the verified test. Losing the new file does not.
-  testPolicyFixtures.git(project, ["mv", "tests/app.test.js", "tests/renamed.test.js"]);
-  testPolicyFixtures.git(project, ["commit", "-qm", "rename a regression test"]);
+  // Follow the pure rename even when a later commit extends the test.
+  const git = (...args) => testPolicyFixtures.git(project, args);
+  const renamed = "tests/renamed.test.js";
+  git("mv", "tests/app.test.js", renamed);
+  git("commit", "-qm", "rename a regression test");
   run(project, ["validate"]);
+  const pureRename = git("rev-parse", "HEAD");
+  const original = fs.readFileSync(path.join(project, renamed));
+  fs.appendFileSync(path.join(project, renamed), "require('node:assert').equal(2, 2);\n");
+  git("commit", "-qam", "append another regression");
+  run(project, ["validate"]);
+  const extended = git("rev-parse", "HEAD");
+
+  // Restoring the original bytes cannot turn a deletion or a rewrite into a pure rename.
+  git("rm", "-q", renamed);
+  git("commit", "-qm", "delete the regression");
+  write(project, renamed, original);
+  git("add", renamed);
+  git("commit", "-qm", "recreate the file");
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /测试文件不存在/);
+  git("checkout", "-q", "--detach", pureRename);
+  const rewritten = "tests/rewritten.test.js";
+  git("mv", renamed, rewritten);
+  write(project, rewritten, "// unrelated test\n");
+  git("commit", "-qam", "rename and rewrite together");
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /测试文件不存在/);
+  git("checkout", "-q", "--detach", extended);
   // Later rounds may change HEAD without invalidating historical verification.
   write(project, "README.md", "later round documentation\n");
   execFileSync("git", ["add", "README.md"], { cwd: project });
@@ -1501,7 +1585,7 @@ test("blocked finding can advance to the next finding", () => {
   assert.equal(findingAfter.unresolved, false);
 });
 
-for (const file of ["src/manual.js", "README.md"]) test(`manual finding can repair and verify ${file} without an automated test`, () => {
+for (const file of ["src/manual.js", "README.md", "tests/README.md"]) test(`manual finding can repair and verify ${file} without an automated test`, () => {
   const project = makeProject();
   init(project, 2);
   run(project, ["advance", "--to", "review"]);
@@ -1523,11 +1607,11 @@ for (const file of ["src/manual.js", "README.md"]) test(`manual finding can repa
   run(project, ["advance", "--to", "repair"]);
 
   write(project, `${evidence}/implementation-result.md`, "# Implementation Result\n\n## Manual\n\nfixed the flow\n");
-  write(project, file, file === "README.md" ? "Document the correct button.\n" : "module.exports = 1;\n");
+  write(project, file, file.endsWith(".md") ? "Document the correct button.\n" : "module.exports = 1;\n");
   execFileSync("git", ["add", file], { cwd: project });
   testPolicyFixtures.writeGreenEvidence(project, evidence, testPolicyFixtures.git(project, ["write-tree"]));
   const guard = ["guard-commit", "--finding", "R1-F001-FUNC"];
-  if (file === "README.md") run(project, guard, { expectFail: true });
+  if (file.endsWith(".md")) run(project, guard, { expectFail: true });
   run(project, [...guard, "--manual"]);
   execFileSync("git", ["commit", "-qm", "fix(review): R1-F001-FUNC manual"], { cwd: project });
   const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();

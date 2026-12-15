@@ -334,9 +334,13 @@ function validateAdjacentPromotions(project, state, data, errors) {
     }
     const owner = state.adjacent_registry.find((item) => item.test_path === promotion.test_path);
     const target = data.findings.find((item) => item.id === promotion.finding_id);
-    if (seen.has(promotion.test_path)) errors.push(`相邻测试重复升级：${promotion.test_path}`);
-    seen.add(promotion.test_path);
-    if (!owner || !target || target.decision !== "accepted" || target.verification !== "pass" || !(target.test_files || []).includes(promotion.formal_test)) {
+    if (!promotion.invalidated_at) {
+      if (seen.has(promotion.test_path)) errors.push(`相邻测试重复升级：${promotion.test_path}`);
+      seen.add(promotion.test_path);
+    }
+    const verified = target?.decision === "accepted" && target.verification === "pass" &&
+      target.test_files?.includes(promotion.formal_test);
+    if (!owner || !target || (!promotion.invalidated_at && !verified)) {
       errors.push(`相邻测试升级缺少已验证 finding 的正式回归测试：${promotion.test_path}`);
       continue;
     }
@@ -841,6 +845,7 @@ function validateRoundRegression(project, round, errors, { requireCurrentHead = 
 function adjacentTestPaths(state, project) {
   const promoted = new Set();
   for (const promotion of state.adjacent_promotions) {
+    if (promotion.invalidated_at) continue;
     // Keep the historical promotion. Select the original whenever its formal
     // replacement cannot be confirmed against both HEAD and the checkout.
     if (!gitFileMatchesHead(project, promotion.formal_test)) continue;
@@ -857,22 +862,22 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
     policy = parseBaselinePolicy(project).policy, { git, failedAuditHead } = batchChecks(project, state, errors)) {
   const batches = state.final_audit?.preflight_batches;
   const batch = (Array.isArray(batches) ? batches : []).find((item) => item?.attempt === attempt);
-  // If audit findings exhausted the remaining budget, the preflight is historical.
-  // Its recorded selection predates those fixes. They still block convergence.
-  const historical = state.current_phase === "report" && data.findings.some(finding =>
-    finding.source === "final-audit" && finding.audit_attempt === attempt && finding.decision === "accepted");
-  const paths = historical ? batch?.test_paths : adjacentTestPaths(state, project);
-  if (historical && !batch) return;
-  if (!Array.isArray(paths) || (historical && (!paths.length || paths.some(file => !state.adjacent_registry.some(entry => entry.test_path === file))))) {
+  // Freeze the selection, including an empty plan. A later change to a formal
+  // replacement affects the next audit, never a preflight that already ran.
+  const started = state.final_audit_attempt === attempt && ["final_audit", "report"].includes(state.current_phase);
+  const paths = started ? state.final_audit.started_paths : adjacentTestPaths(state, project);
+  const registered = started && new Set(state.adjacent_registry.map(entry => entry.test_path));
+  if (!Array.isArray(paths) || (started && paths.some(file => !registered.has(file)))) {
     errors.push("final audit attempt " + attempt + ": 历史批测路径未登记");
     return;
   }
-  if (!paths.length) return;
+  if (!paths.length) return paths;
   if (!batch) {
     errors.push(`final audit attempt ${attempt}: 缺少终审前全历史相邻测试批测`);
     return;
   }
-  if (batch.round !== state.current_round) errors.push(`final audit attempt ${attempt}: 必须在当前轮结束后执行聚合批测`);
+  const audit = state.final_audit.attempts.find(item => item.attempt === attempt);
+  if (batch.round !== (audit?.round ?? state.current_round)) errors.push(`final audit attempt ${attempt}: 必须在当前轮结束后执行聚合批测`);
   const evidencePath = adjacentReportPath(project, batch.round, attempt);
   if (!fs.existsSync(evidencePath)) errors.push(`final audit attempt ${attempt}: 缺少 adjacent-batch.md`);
   else {
@@ -884,13 +889,8 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
     errors.push(`final audit attempt ${attempt}: test_paths 必须覆盖所有已完成轮次的相邻测试`);
   }
   validateBatchFiles(project, state, policy, paths, batch, "final audit attempt " + attempt, errors);
-  // Once an audit starts, its preflight describes that revision. A later commit
-  // must not prevent reporting a failed audit or invalidate an archived run.
-  const started = state.final_audit_attempt === attempt && ["final_audit", "report"].includes(state.current_phase);
-  const audit = state.final_audit.attempts.find(item => item.attempt === attempt);
-  const expected = historical ? audit?.full_evidence?.tested_commit
-    : started ? state.final_audit.started_head : gitHead(project);
-  if (batch.tested_commit !== expected) errors.push(historical ? "历史聚合批测必须对应当时的审计提交" : `final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
+  const expected = started ? state.final_audit.started_head : gitHead(project);
+  if (batch.tested_commit !== expected) errors.push(started ? "历史聚合批测必须对应当时的审计提交" : `final audit attempt ${attempt}: 聚合批测已过期，tested_commit 必须是当前 HEAD`);
   validateTestedCommit(git, batch.tested_commit, batch.tree_hash, `final audit attempt ${attempt}`, errors, failedAuditHead);
   const resultErrors = [];
   validateBatchResult(batch, paths, state, resultErrors);
@@ -899,6 +899,7 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
   if (logPath && sha256File(logPath) !== batch.log_sha256) errors.push(`final audit attempt ${attempt}: 原始日志哈希不匹配`);
   if (logPath) errors.push(...validateAdjacentLog(project, batch, state));
   if (batch.status !== "pass") errors.push(`final audit attempt ${attempt}: 全历史相邻测试批测尚未通过（${batch.status}）`);
+  return paths;
 }
 
 function parseImplementationEvidence(project, filename, expectedTreeHash = null, { finding = null, baseline = parseBaselinePolicy(project) } = {}) {

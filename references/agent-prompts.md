@@ -417,7 +417,7 @@ blockers: []
 
 ## 5. 实现代理（Implementation Agent）
 
-发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。bounded 候选按阶段手册 §3.0 替换正式提交和交付要求。确认 RED 并在分配的分支提交候选后，再在该 worktree 对候选 HEAD 运行两条 `run-logged --candidate` 预检。测试按 progressive / default / full-everywhere 分别用 fast / impacted / full，质量命令另加 `--quality`。返回完整 SHA、变更路径和本次两份日志。主代理负责提升，集成后再走正式门禁。
+发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。bounded 候选按阶段手册 §3.0 替换正式提交和交付要求。确认 RED 并在分配的分支提交候选后，再在该 worktree 对候选 HEAD 用 `run-logged --candidate` 预检。测试按 progressive / default / full-everywhere 分别用 fast / impacted / full，适用的质量命令另加 `--quality`，baseline 已明确 `not_applicable` 时省略。返回完整 SHA、变更路径和本次预检日志。主代理负责提升，集成后再走正式门禁。
 
 正式实现报告写入 finding 目录的 `implementation-result.md`。记录 RED、GREEN、正式测试路径和提交；按 `evidence-structure.md` 的 `Reviewctl GREEN Evidence` 格式保存机器证据。手工复现写明 Manual 步骤。与用户改动无法安全分离时，报告 `prepared` 并提供 `Manual Merge Guidance`（冲突文件、补丁、合并步骤、验证命令和风险）。
 
