@@ -134,6 +134,39 @@ for (const action of ACTIONS) {
     run(project, ["validate"]);
   });
 }
+test("main-agent disclosures are checked before recording or archiving an attempt", t => {
+  const project = fixture(t);
+  const dir = `.review-evidence/round-1/${ID}`;
+  const adjudication = dir + "/adjudication.md";
+  const verification = dir + "/verification-result.md";
+  const archive = path.join(project, dir, "verification-attempt-1.md");
+  const snapshot = () => ["state", "findings"].map(name => read(project, ".review-evidence/" + name + ".json"));
+  const decision = "**Status**: accepted\n";
+  const verdict = "**Final Verdict**: fail\n";
+  authorize(project, ACTIONS[0], "authorized");
+  write(project, adjudication, decision);
+  const initial = snapshot();
+  run(project, recordArgs(ACTIONS[0]), /adjudication\.md.*高风险/);
+  assert.deepEqual(snapshot(), initial);
+
+  // The finding had an independent replay. Only the verification uses the fallback.
+  prepareVerification(project);
+  authorize(project, ACTIONS[1], "authorized");
+  write(project, verification, verdict);
+  const pending = snapshot();
+  const rejected = run(project, recordArgs(ACTIONS[1]), /verification-result\.md.*main-agent/);
+  assert.match(rejected.stderr, /adjudication\.md.*高风险/);
+  assert.deepEqual(snapshot(), pending);
+  assert.ok(!fs.existsSync(archive));
+  write(project, adjudication, decision + "高风险\n");
+  write(project, verification, verdict + "main-agent\n");
+  run(project, recordArgs(ACTIONS[1]));
+  assert.equal(fs.readFileSync(archive, "utf8"), verdict + "main-agent\n");
+  run(project, ["validate"]);
+  write(project, verification, verdict);
+  run(project, ["validate"], /verification-result\.md.*main-agent/);
+});
+
 test("deferred include keeps only the original replay grant and checks a new challenge separately", (t) => {
   const project = reviewProject(t);
   roundHandoffs(project, 1);

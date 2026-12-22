@@ -13,7 +13,8 @@ const project = fs.mkdtempSync(path.join(os.tmpdir(), "reviewctl-optimistic-"));
 execFileSync("git", ["init", "-q"], { cwd: project });
 execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: project });
 execFileSync("git", ["config", "user.name", "Review Test"], { cwd: project });
-write(project, ".gitignore", ".review-evidence/\n.env\n");
+// Candidate isolation must not depend on the user's ignore rules.
+write(project, ".gitignore", ".env\n");
 write(project, "src.js", "module.exports = 1;\n");
 execFileSync("git", ["add", "."], { cwd: project });
 execFileSync("git", ["commit", "-qm", "init"], { cwd: project });
@@ -76,8 +77,41 @@ write(project, "tests/review/reproductions/r1_f002_fix.test.js", "test\n");
 write(project, ".review-evidence/round-1/" + second + "/replay-review.md", "replayed\n");
 write(project, "tests/review/reproductions/r1_f001_fix.test.js", "test\n");
 write(project, ".review-evidence/round-1/R1-F001-FUNC/replay-review.md", "replayed\n");
-start(first, worktree);
+// A junction/symlink outside the project can still point back into it.
+const linkedProject = worktree + "-link";
+fs.symlinkSync(project, linkedProject, "junction");
+try {
+  assert.throws(() => start(first, path.join(linkedProject, "nested", "candidate")), /项目目录之外/);
+  assert.equal(fs.existsSync(path.join(project, "nested")), false);
+} finally {
+  fs.unlinkSync(linkedProject);
+}
+const mainUntracked = () => git(project, ["ls-files", "-o", "--exclude-standard", "--", ".review-evidence/state.json"]);
+const beforeStart = mainUntracked();
+const started = start(first, worktree);
+assert.throws(() => start(second, path.join(worktree, "nested")), /其他候选/);
 start(second, otherWorktree);
+assert.ok(started.includes(CLI));
+const check = dir => execFileSync(process.execPath, [CLI, "optimistic-check", "--project", project, "--id", first],
+  { cwd: dir, encoding: "utf8", stdio: "pipe" });
+assert.match(check(worktree), /R1-F001-FUNC/);
+assert.throws(() => check(otherWorktree), /候选根目录/);
+assert.throws(() => check(project), /候选根目录/);
+const wrongLog = ".review-evidence/wrong-worktree.log";
+if (process.platform === "win32") {
+  for (const shell of ["bash", "BASH.EXE"]) {
+    assert.throws(() => run(project, ["run-logged", "--shell", shell, "--command", "node test.js", "--log", wrongLog]), /Git Bash.*绝对路径/);
+  }
+}
+assert.throws(() => run(project, ["run-logged", "--candidate", "--command", "node test.js", "--log", wrongLog]), /主工作树/);
+assert.equal(fs.existsSync(path.join(project, wrongLog)), false);
+assert.equal(git(worktree, ["check-ignore", ".review-evidence/output.log"]), ".review-evidence/output.log");
+assert.equal(mainUntracked(), beforeStart);
+const localIgnore = path.join(worktree, ".review-evidence/.gitignore");
+const ignoreText = fs.readFileSync(localIgnore);
+fs.appendFileSync(localIgnore, "# user edits\n");
+assert.throws(() => discard(first), /ignored/);
+fs.writeFileSync(localIgnore, ignoreText);
 // Refuse ignored data even when ordinary git status is empty.
 for (const file of [".env", ".review-evidence/local.txt"]) {
   write(worktree, file, "private fixture\n");
@@ -141,7 +175,19 @@ for (const log of [forbidden.testLog, forbidden.qualityLog]) {
 git(worktree, ["rm", "--", transientFile]);
 git(worktree, ["commit", "-qm", "remove temporary artifact"]);
 const original = precheck(worktree);
+// Well-formed hand-built markers and an edited log with the original run ID
+// must both fail, even though branch, candidate hash and exit code still match.
+const originalLog = path.join(worktree, original.testLog);
+const authentic = fs.readFileSync(originalLog, "utf8");
+const runId = authentic.match(/^REVIEWCTL_BEGIN=([a-f0-9]{32})$/m)[1];
+for (const text of [authentic.replaceAll(runId, "f".repeat(32)), authentic.replace("EXIT_CODE=0", "invented\nEXIT_CODE=0")]) {
+  fs.writeFileSync(originalLog, text);
+  assert.throws(() => record(first, original), /回执/);
+  assert.equal(entry(first).status, "started");
+}
+fs.writeFileSync(originalLog, authentic);
 git(worktree, ["checkout", "-qb", "other-branch"]);
+assert.throws(() => check(worktree), /候选分支/);
 assert.throws(() => record(first, original), /候选分支/);
 git(worktree, ["checkout", "-q", entry(first).branch]);
 git(worktree, ["update-index", "--assume-unchanged", "src.js"]);
@@ -157,6 +203,14 @@ for (const log of [original.testLog, original.qualityLog]) {
   fs.renameSync(path.join(worktree, log), path.join(project, log));
 }
 recordCandidate(first, worktree);
+const firstArchive = path.join(project, entry(first).test_log);
+const validLog = fs.readFileSync(firstArchive);
+fs.appendFileSync(firstArchive, "unexpected edits\n");
+assert.throws(() => run(project, ["validate", "--json"]), error => /候选预检归档/.test(error.stdout));
+assert.throws(() => promote(first), /归档/);
+assert.throws(() => discard(first), /归档/);
+assert.equal(entry(first).status, "candidate_green");
+fs.writeFileSync(firstArchive, validLog);
 // A fresh worktree has an empty gitlink. Git status misses files placed inside it.
 const localFile = "deps/local vendor/local.txt";
 write(worktree, localFile, "local notes\n");
@@ -196,6 +250,12 @@ const testArchive = path.join(project, old.test_log);
 const qualityArchive = path.join(project, old.quality_log);
 const firstTest = fs.readFileSync(testArchive);
 const firstQuality = fs.readFileSync(qualityArchive);
+const { archivedAttempts, archiveErrors } = require("./lib/optimistic-evidence");
+const legacy = { ...old };
+delete legacy.archived_attempts;
+delete legacy.log_sha256;
+assert.deepEqual(archivedAttempts(legacy), []);
+assert.deepEqual(archiveErrors(project, legacy), []);
 const savedTest = old.log_sources[0];
 fs.appendFileSync(savedTest, "local notes\n");
 assert.throws(() => discard(second), /ignored/);
@@ -203,6 +263,11 @@ assert.match(fs.readFileSync(savedTest, "utf8"), /local notes/);
 fs.writeFileSync(savedTest, firstTest);
 discard(second);
 assert.equal(fs.existsSync(otherWorktree), false);
+fs.appendFileSync(testArchive, "damaged before retry\n");
+assert.throws(() => start(second, otherWorktree), /候选预检归档/);
+assert.equal(fs.existsSync(otherWorktree), false);
+assert.equal(entry(second).status, "discarded");
+fs.writeFileSync(testArchive, firstTest);
 start(second, otherWorktree);
 const pending = entry(second);
 assert.equal(pending.status, "started");
@@ -211,6 +276,16 @@ assert.equal(pending.quality_status, "not_run");
 assert.equal(pending.test_log, null);
 assert.equal(pending.quality_log, null);
 assert.equal(pending.attempt, old.attempt + 1);
+const archived = ({ attempt, quality_status, log_sha256 }) => ({ attempt, quality_status, log_sha256 });
+assert.deepEqual(pending.archived_attempts, [archived(old)]);
+assert.ok(archiveErrors(project, { ...pending, archived_attempts: [null] }).length);
+assert.ok(archiveErrors(project, { ...pending, archived_attempts: [archived(old), archived(old)] }).length);
+// Reopening must preserve validation of the old logs even before new prechecks.
+const missingArchive = log => assert.throws(() => run(project, ["validate", "--json"]),
+  error => error.stdout.includes("候选预检归档") && error.stdout.includes(log));
+fs.unlinkSync(qualityArchive);
+missingArchive(old.quality_log);
+fs.writeFileSync(qualityArchive, firstQuality);
 git(otherWorktree, ["merge", "--ff-only", old.candidate_commit]);
 const fresh = precheck(otherWorktree);
 assert.equal(fresh.candidate, old.candidate_commit);
@@ -228,6 +303,10 @@ assert.equal(fs.readFileSync(conflictingLog, "utf8"), "existing evidence");
 assert.equal(entry(second).test_log, null);
 fs.unlinkSync(conflictingLog);
 record(second, fresh);
+const retry = entry(second);
+fs.appendFileSync(testArchive, "damaged after retry\n");
+missingArchive(old.test_log);
+fs.writeFileSync(testArchive, firstTest);
 for (const [key, source] of [["test_log", fresh.testLog], ["quality_log", fresh.qualityLog]]) {
   assert.notEqual(entry(second)[key], old[key]);
   assert.deepEqual(fs.readFileSync(path.join(project, entry(second)[key])), fs.readFileSync(path.join(otherWorktree, source)));
@@ -298,6 +377,8 @@ discard(second);
 const lines = Array.from({ length: 15 }, (_, index) => "// line " + index + "\n").join("");
 commitFile(project, "other.js", lines);
 start(second, otherWorktree);
+// The discarded, untested attempt between these retries adds no archive.
+assert.deepEqual(entry(second).archived_attempts, [archived(old), archived(retry)]);
 commitFile(otherWorktree, "other.js", lines.replace("line 0", "candidate"));
 recordCandidate(second, otherWorktree);
 commitFile(project, "other.js", lines.replace("line 14", "main"));
@@ -308,7 +389,12 @@ function assertRejected(status) {
   assert.equal(entry(second).status, status);
   assert.equal(git(project, ["write-tree"]), index);
   assert.equal(git(project, ["diff", "--name-only"]), "");
+  const rejected = entry(second);
+  assert.throws(() => start(second, worktree), /optimistic-discard --id R1-F002-FUNC/);
+  assert.deepEqual(entry(second), rejected);
+  assert.equal(fs.existsSync(worktree), false);
   discard(second);
+  assert.equal(fs.existsSync(rejected.worktree), false);
 }
 assertRejected("stale");
 
@@ -354,6 +440,7 @@ write(project, ".review-evidence/baseline.md", baseline);
 // A different repository can occupy the same path with the same ref and SHA.
 start(second, otherWorktree);
 const replacement = entry(second);
+assert.deepEqual(replacement.archived_attempts.at(-1), archived(testOnlyEntry));
 git(project, ["worktree", "remove", otherWorktree]);
 git(project, ["clone", "-q", "--branch", replacement.branch, project, otherWorktree]);
 assert.equal(git(otherWorktree, ["rev-parse", "HEAD"]), replacement.base_commit);

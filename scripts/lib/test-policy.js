@@ -6,6 +6,7 @@ const { execFileSync } = require("node:child_process");
 const { EVIDENCE, gitHead } = require("./state");
 const { DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, projectClean, validateAdjacentPaths, checkAdjacentFiles } = require("./test-layout");
 const { gitFileMatchesHead } = require("./staged-baseline");
+const { parseAdjacentRunners, adjacentGroups, expandAdjacentCommand } = require("./adjacent-plan");
 
 function section(markdown, title) {
   const lines = String(markdown).replace(/\r/g, "").split("\n");
@@ -194,31 +195,8 @@ function parseBaselinePolicy(project) {
       errors.push("缩放 fast profile 必须填写 Fast profile semantics，说明保留契约和未覆盖语义");
     }
   }
-  const template = policy.adjacentCommand;
-  const placeholders = template.match(/\{[^{}]*\}/g) || [];
-  if (!template || template === policy.fullCommand || placeholders.length !== 1 ||
-      !/\S[ \t]+\{test_(?:paths|stems)\}$/.test(template) || /[|;&<>`*?]|(?:^|\s)#|--passWithNoTests/i.test(template) ||
-      template.replace(/\\/g, "/").toLowerCase().includes(policy.layout.root.toLowerCase() + "/verifications")) {
-    errors.push("Adjacent test command 必须独立配置，以唯一的 {test_paths} 或 {test_stems} 结尾，不能扫描目录或吞掉失败");
-  }
-  if (policy.selectorFlag && !/^--?[a-z][a-z0-9-]*$/i.test(policy.selectorFlag)) {
-    errors.push("Adjacent selector flag 必须是单个选项，如 --test");
-  }
-  if (/^cargo(?:\.exe)?\s+(?:\+\S+\s+)?test\b/i.test(template) &&
-      (/\s--test\s/.test(template) || policy.selectorFlag !== "--test" || placeholders[0] !== "{test_stems}")) {
-    errors.push("cargo test --test 接受目标名，请用 cargo test {test_stems} 和 Adjacent selector flag: --test，或使用项目适配脚本");
-  }
+  policy.adjacentRunners = parseAdjacentRunners(scope, policy, errors);
   return { policy, errors };
-}
-
-function expandAdjacentCommand(policy, paths) {
-  validateAdjacentPaths(paths, policy.layout);
-  const stems = policy.adjacentCommand.endsWith("{test_stems}");
-  const selectors = paths.map(file => stems ? path.posix.parse(file).name : file);
-  if (selectors.some(value => !value || value.startsWith("-"))) throw new Error("相邻测试选择器不得为空或以 - 开头");
-  if (new Set(selectors).size !== selectors.length) throw new Error("相邻测试选择器重复，请使用 {test_paths} 及项目适配脚本");
-  const args = selectors.map(value => policy.selectorFlag ? policy.selectorFlag + " " + value : value);
-  return policy.adjacentCommand.replace(/\{test_(?:paths|stems)\}$/, args.join(" "));
 }
 
 function hasExactCommand(log, command) {
@@ -234,7 +212,54 @@ function isAdjacentReportName(file) {
   return /^adjacent-batch(?:-attempt-\d+)?\.md$/i.test(path.basename(file));
 }
 
+function batchRuns(batch) {
+  if (batch.status === "blocked") return [];
+  return Array.isArray(batch.runs) ? batch.runs : [batch];
+}
+
 function validateBatchResult(batch, paths, state, errors) {
+  if (batch.interruption !== undefined && (typeof batch.interruption !== "string" || !batch.interruption.trim() ||
+      !Array.isArray(batch.runs) || batch.status !== "fail" || typeof batch.reason !== "string" || !batch.reason.trim())) {
+    errors.push("中断的批测清单仅可用于登记已知失败，需 --status fail 和 --reason 说明中断原因");
+  }
+  if (batch.status === "blocked") {
+    if (typeof batch.reason !== "string" || !batch.reason.trim()) errors.push("blocked 必须提供 --reason");
+    if (["command", "log", "log_sha256", "test_count", "failed_count", "exit_status", "runs", "failures", "batch_id"].some(k => k in batch)) {
+      errors.push("blocked 只登记阻塞原因和批测范围，不能声称已有运行结果");
+    }
+    return;
+  }
+  if (batch.runs !== undefined) {
+    if (!Array.isArray(batch.runs) || !batch.runs.length || !Array.isArray(batch.failures)) {
+      errors.push("分组批测必须提供 runs 和 failures 数组");
+      return;
+    }
+    const failedOwners = new Set();
+    for (const run of batch.runs) {
+      if (!run || !Array.isArray(run.test_paths)) {
+        errors.push("分组批测缺少 test_paths");
+        continue;
+      }
+      const failed = run.failed_count > 0;
+      const owners = state.adjacent_registry.filter(entry => run.test_paths.includes(entry.test_path)).map(entry => entry.finding_id);
+      if (failed) for (const id of owners) failedOwners.add(id);
+      // A test failure takes precedence over a different runner's outage.
+      // Retain the incomplete run and require its reason before adjudication.
+      const interrupted = batch.status === "fail" && (run.exit_status !== 0 || run.test_count < run.test_paths.length);
+      const status = failed ? "fail" : batch.status === "inconclusive" || interrupted ? "inconclusive" : "pass";
+      validateSingleResult({ ...run, status, reason: batch.reason,
+        failures: failed ? batch.failures.filter(id => owners.includes(id)) : [] }, run.test_paths, state, errors);
+    }
+    const expected = failedOwners.size ? "fail" : batch.status === "inconclusive" ? "inconclusive" : "pass";
+    if (batch.status !== expected || batch.failures.some(id => !failedOwners.has(id))) {
+      errors.push("批测 status 和 --failed-finding 必须与各组失败结果一致");
+    }
+    return;
+  }
+  validateSingleResult(batch, paths, state, errors);
+}
+
+function validateSingleResult(batch, paths, state, errors) {
   const { status, exit_status: exit, test_count: total, failed_count: failed, failures } = batch;
   if (![total, failed, exit].every(n => Number.isSafeInteger(n) && n >= 0) || failed > total) {
     errors.push("相邻批测计数或退出码非法");
@@ -248,25 +273,64 @@ function validateBatchResult(batch, paths, state, errors) {
       errors.push("fail 必须有非零退出码、失败计数和失败测试原所属 --failed-finding");
     }
   } else if (status === "inconclusive") {
+    if (failed !== 0 || failures.length) errors.push("有明确测试失败时必须登记 --status fail 并回裁决，不能登记 inconclusive");
     if (typeof batch.reason !== "string" || !batch.reason.trim()) errors.push("inconclusive 必须提供 --reason");
   } else errors.push("批测 status 必须是 pass、fail 或 inconclusive");
 }
 
+function adjacentReportText(batch) {
+  const prefix = batch.attempt ? "Final " : "";
+  return `# ${prefix}Adjacent Test Batch\n\n## Reviewctl ${prefix}Adjacent Batch Evidence\n\n\`\`\`json\n${JSON.stringify(batch, null, 2)}\n\`\`\`\n`;
+}
+
+// An interruption can leave the live record in the last archive with either
+// the old or the newly written report. Resume only an exact pending retry.
+function adjacentArchives(report, live, pending) {
+  const dir = path.dirname(report);
+  const files = [];
+  let highest = 0n;
+  for (const name of fs.readdirSync(dir)) {
+    const match = /^adjacent-batch-attempt-(\d+)\.md$/.exec(name);
+    if (!match) continue;
+    files.push(path.join(dir, name));
+    const sequence = BigInt(match[1]);
+    if (sequence > highest) highest = sequence;
+  }
+  const archive = n => path.join(dir, `adjacent-batch-attempt-${n}.md`);
+  const tail = archive(highest);
+  let copiedReport = null, replaced = false;
+  if (highest > 0n && fs.lstatSync(tail, { throwIfNoEntry: false })?.isFile() &&
+      fs.lstatSync(report, { throwIfNoEntry: false })?.isFile()) {
+    const archived = fs.readFileSync(tail);
+    const current = fs.readFileSync(report);
+    if (current.equals(archived)) copiedReport = tail;
+    else if (pending && live && current.equals(Buffer.from(adjacentReportText(pending))) &&
+        archived.equals(Buffer.from(adjacentReportText(live)))) {
+      copiedReport = tail;
+      replaced = true;
+    }
+  }
+  return { files, copiedReport, replaced, next: archive(highest + 1n) };
+}
+
 // Retries replace the live entry. A preflight can move to another round while
 // keeping its attempt number, leaving its numbered archives in the old round.
-function* archivedBatches(project, state, errors) {
+function* archivedBatches(project, state, errors, pending) {
   const preflights = state.final_audit.preflight_batches;
   const attempts = [null, ...preflights.map(item => item.attempt)];
   for (const round of state.rounds) {
     for (const attempt of attempts) {
-      const dir = path.dirname(adjacentReportPath(project, round.round, attempt));
-      if (!fs.existsSync(dir)) continue;
+      const report = adjacentReportPath(project, round.round, attempt);
+      if (!fs.existsSync(path.dirname(report))) continue;
+      const live = attempt ? preflights.find(item => item.attempt === attempt && item.round === round.round) : round.adjacent_batch;
+      const retry = round.round === state.current_round && (pending?.attempt ?? null) === attempt ? pending : null;
+      const { files, copiedReport } = adjacentArchives(report, live, retry);
       const heading = attempt ? "Reviewctl Final Adjacent Batch Evidence" : "Reviewctl Adjacent Batch Evidence";
-      for (const name of fs.readdirSync(dir)) {
-        if (!/^adjacent-batch-attempt-\d+\.md$/.test(name)) continue;
-        const file = path.join(dir, name);
+      for (const file of files) {
         const parsed = parseJsonSection(fs.readFileSync(file, "utf8"), heading, file);
         errors.push(...parsed.errors);
+        // The live entry still indexes all its logs, including against pending runs.
+        if (file === copiedReport && live && JSON.stringify(parsed.value) === JSON.stringify(live)) continue;
         if (parsed.value) yield parsed.value;
       }
     }
@@ -277,9 +341,10 @@ function* archivedBatches(project, state, errors) {
 function logIndex(project) {
   const files = new Set();
   const runs = new Set();
-  return log => {
+  return (log, checkFile) => {
     if (!log) return false;
     const file = resolveEvidencePath(project, log, [], "log");
+    if (checkFile) checkFile(file);
     if (!file) return false;
     const { dev, ino } = fs.statSync(file, { bigint: true });
     const key = `${dev}:${ino}`;
@@ -295,27 +360,51 @@ function validateAdjacentHistory(project, state, errors, pending = null) {
   const live = [...state.final_audit.preflight_batches, ...state.rounds.map(round => round.adjacent_batch)].filter(Boolean);
   if (!live.length && !pending) return;
   const index = logIndex(project);
-  for (const archived of archivedBatches(project, state, errors)) index(archived.log);
-  if (pending) {
-    for (const batch of live) index(batch.log);
-  }
-  for (const batch of pending ? [pending] : live) {
-    if (index(batch.log)) errors.push(`相邻批测必须使用本次独立运行的日志，重跑请使用新的 --log 路径：${batch.log}`);
+  // Check raw evidence even while a round is open or a preflight awaits retry.
+  // Its plan and HEAD can legitimately be stale at this point.
+  for (const batch of [...archivedBatches(project, state, errors, pending), ...live, ...(pending ? [pending] : [])]) {
+    for (const run of batchRuns(batch)) {
+      if (!run?.log || typeof run.log !== "string") {
+        errors.push("相邻批测缺少原始日志");
+        continue;
+      }
+      const duplicate = index(run.log, file => {
+        if (batch === pending) return; // validateAdjacentLog checks new evidence.
+        if (!file || sha256File(file) !== run.log_sha256) {
+          errors.push("重跑必须保留上次原始日志，文件缺失或日志哈希不匹配：" + run.log);
+        }
+      });
+      if (duplicate) errors.push(`相邻批测必须使用本次独立运行的日志，重跑请使用新的 --log 路径：${run.log}`);
+    }
   }
 }
 
 function validateAdjacentLog(project, batch, state, round = batch.round ?? state.current_round) {
   const errors = [];
+  for (const run of batchRuns(batch)) {
+    if (!run || typeof run.log !== "string") {
+      errors.push("相邻批测缺少原始日志");
+      continue;
+    }
+    errors.push(...validateRunLog(project, run, round, batch.attempt, !batch.runs && batch.status === "inconclusive",
+      batch.runs ? batch.batch_id : null));
+  }
+  return errors;
+}
+
+function validateRunLog(project, batch, round, attempt, inconclusive, batchId) {
+  const errors = [];
   const logPath = resolveEvidencePath(project, batch.log, errors, "adjacent batch log");
   if (!logPath) return errors;
-  const report = adjacentReportPath(project, round, batch.attempt);
+  const report = adjacentReportPath(project, round, attempt);
   if (isAdjacentReportName(logPath) || sameEvidenceFile(project, report, logPath)) {
     return ["--log 应指向 run-logged 的独立原始日志（如 adjacent.log），不能用 CLI 自动生成的 adjacent-batch.md 或其归档"];
   }
-  if (batch.status === "inconclusive") {
+  if (sha256File(logPath) !== batch.log_sha256) errors.push("adjacent batch 原始日志哈希不匹配：" + batch.log);
+  if (inconclusive) {
     if (!hasExactCommand(fs.readFileSync(logPath, "utf8"), batch.command)) errors.push("adjacent batch log COMMAND 与展开后的命令不一致");
-  } else if (!hasRunMarkers(logPath, batch.command, batch.exit_status)) {
-    errors.push("adjacent batch log 必须记录唯一、精确的 COMMAND 和 EXIT_CODE");
+  } else if (!hasRunMarkers(logPath, batch.command, batch.exit_status, "COMMAND", { batchId })) {
+    errors.push("adjacent batch log 必须记录唯一、精确的 COMMAND 和 EXIT_CODE，run-adjacent 生成的日志须通过 --runs 原清单登记");
   }
   return errors;
 }
@@ -471,24 +560,25 @@ function validateFindingLogs(project, state, data, policy, errors, pending) {
   }
 }
 
-function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND", { candidate = false } = {}) {
-  return matchesLogMarkers(fs.readFileSync(logPath, "utf8"), commandKey, command, `EXIT_CODE=${exitStatus}`, candidate);
+function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND", options) {
+  return matchesLogMarkers(fs.readFileSync(logPath, "utf8"), commandKey, command, `EXIT_CODE=${exitStatus}`, options);
 }
 
-function matchesLogMarkers(log, commandKey, command, exitLine, candidate = false) {
+function matchesLogMarkers(log, commandKey, command, exitLine, { candidate = false, batchId = null } = {}) {
   const lines = log.split(/\r?\n/);
   const expected = `${commandKey}=${command}`;
   const marker = lines.findIndex((line) => /^REVIEWCTL_(?:BEGIN|END)=/.test(line));
   if (marker !== -1) {
     // Only the runner's header and footer count. Candidate metadata occupies lines 2 and 3.
     const id = /^REVIEWCTL_BEGIN=([0-9a-f]{32})$/.exec(lines[marker])?.[1];
-    if (!id || lines[0] !== expected || marker !== (candidate ? 3 : 1)) return false;
+    if (!id || lines[0] !== expected || marker !== (candidate ? 3 : batchId ? 2 : 1)) return false;
+    if (batchId && lines[1] !== "ADJACENT_BATCH=" + batchId) return false;
     if (candidate && (!/^(?:QUALITY_)?TREE_HASH=/.test(lines[1]) || !lines[2].startsWith("CANDIDATE_REF="))) return false;
     if (exitLine === null) return true;
     return lines.at(-3) === exitLine && lines.at(-2) === `REVIEWCTL_END=${id}` && lines.at(-1) === "";
   }
 
-  if (candidate) return false;
+  if (candidate || batchId) return false;
   // Unmarked historical and manual logs require unique, exact markers.
   const commandMarker = commandKey === "QUALITY_COMMAND" ? /^\s*QUALITY_COMMAND\s*=/ : /^\s*COMMAND\s*=/;
   const commands = lines.filter((line) => commandMarker.test(line));
@@ -502,17 +592,11 @@ function parseJsonSection(markdown, heading, label) {
   const errors = [];
   const content = section(markdown, heading);
   if (!content) return { value: null, errors: [`缺少 ${label} 小节`] };
-  const fence = String.fromCharCode(96).repeat(3);
-  const slash = String.fromCharCode(92);
-  const body = "[" + slash + "s" + slash + "S]*?";
-  const blocks = [...content.matchAll(new RegExp(
-    fence + "json" + slash + "s*(" + body + ")" + fence +
-      "|~~~json" + slash + "s*(" + body + ")~~~",
-    "gi"
-  ))];
+  // A pasted Markdown snippet inside a JSON string is not a closing fence.
+  const blocks = [...content.matchAll(/^[ \t]*(`{3}|~{3})json[ \t]*\n([\s\S]*?)^[ \t]*\1[ \t]*$/gim)];
   if (blocks.length !== 1) return { value: null, errors: [`${label} 必须恰有一个 JSON 代码块`] };
   try {
-    const value = JSON.parse(blocks[0][1] ?? blocks[0][2]);
+    const value = JSON.parse(blocks[0][2]);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("JSON 根值必须是对象");
     return { value, errors };
   } catch (error) {
@@ -571,28 +655,30 @@ function validateFullRun(project, run, policy, label, expectedTreeHash = null) {
   validateRunWorkspace(run, label, expectedTreeHash, errors);
 
   const counts = run.test_counts;
-  if (!counts || !["total", "passed", "failed", "skipped"].every((key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0)) {
-    errors.push(`${label} test_counts 必须包含非负整数 total/passed/failed/skipped`);
-  } else {
-    if (counts.passed < 1) errors.push(`${label} 至少一个测试必须实际通过`);
-    if (counts.failed !== 0) errors.push(`${label} failed 必须为 0`);
-    if (counts.passed + counts.failed + counts.skipped !== counts.total) {
-      errors.push(`${label} passed + failed + skipped 必须等于 total`);
-    }
-    const delta = run.expected_test_count_delta;
+  const invalid = ["total", "passed", "failed", "skipped"].filter(key =>
+    !Number.isSafeInteger(counts?.[key]) || counts[key] < 0);
+  if (invalid.length) errors.push(`${label} test_counts 缺少非负整数或格式不符：${invalid.join(", ")}`);
+  if (counts?.passed === 0) errors.push(`${label} test_counts.passed 至少一个测试必须实际通过`);
+  if (!invalid.includes("failed") && counts.failed !== 0) errors.push(`${label} test_counts.failed 必须为 0`);
+  if (!invalid.length && counts.passed + counts.failed + counts.skipped !== counts.total) {
+    errors.push(`${label} test_counts 的 passed + failed + skipped 必须等于 total`);
+  }
+  // Missing counts do not prevent checking deltas and their explanations.
+  for (const [field, key, base] of [
+    ["total", "expected_test_count_delta", policy.expectedTestCount],
+    ["skipped", "expected_skipped_count_delta", policy.baselineTestCounts.skipped],
+  ]) {
+    const delta = run[key];
     if (!Number.isSafeInteger(delta)) {
-      errors.push(`${label} expected_test_count_delta 必须是整数`);
-    } else if (counts.total !== policy.expectedTestCount + delta) {
-      errors.push(`${label} total 必须等于 baseline 预期数量加 expected_test_count_delta`);
+      errors.push(`${label} ${key} 必须是整数，无变化填 0`);
+      continue;
     }
-    if (delta !== 0 && !(typeof run.expected_test_count_delta_reason === "string" && run.expected_test_count_delta_reason.trim())) {
-      errors.push(`${label} 新增测试数量变化必须说明 expected_test_count_delta_reason`);
+    if (Number.isSafeInteger(counts?.[field]) && counts[field] !== base + delta) {
+      errors.push(`${label} test_counts.${field} 必须等于 baseline ${base} 加 ${key} (${delta})`);
     }
-    const skippedDelta = run.expected_skipped_count_delta;
-    if (!Number.isSafeInteger(skippedDelta) || counts.skipped !== policy.baselineTestCounts.skipped + skippedDelta) {
-      errors.push(`${label} skipped 必须等于 baseline skipped 加 expected_skipped_count_delta`);
-    } else if (skippedDelta !== 0 && !(typeof run.expected_skipped_count_delta_reason === "string" && run.expected_skipped_count_delta_reason.trim())) {
-      errors.push(`${label} skipped 数量变化必须说明 expected_skipped_count_delta_reason`);
+    const reason = key + "_reason";
+    if (delta !== 0 && !(typeof run[reason] === "string" && run[reason].trim())) {
+      errors.push(`${label} ${field} 数量变化必须说明 ${reason}`);
     }
   }
 
@@ -720,16 +806,28 @@ function validateTestedCommit(git, testedCommit, expectedTree, label, errors, fa
   }
 }
 
+function validateBatchPlan(policy, paths, batch, label, errors) {
+  if (batch.status === "blocked") return;
+  // Historical single-command evidence predates the portable length limit.
+  const groups = adjacentGroups(policy, paths, { chunk: batch.runs !== undefined });
+  const runs = batchRuns(batch);
+  const interrupted = batch.interruption && batch.status === "fail" && Array.isArray(batch.runs);
+  if ((!interrupted && runs.length !== groups.length) || !runs.length || runs.length > groups.length ||
+      runs.some((run, i) => run?.command !== groups[i].command ||
+        (batch.runs && JSON.stringify(run?.test_paths) !== JSON.stringify(groups[i].test_paths)))) {
+    errors.push(label + ": adjacent batch command 必须精确运行登记路径，混合项目请用 run-adjacent 和 --runs");
+  }
+}
+
 function validateBatchFiles(project, state, policy, paths, batch, label, errors) {
   const cleaned = state.current_phase === "report" || ["converged", "converged_with_manual_merge", "incomplete"].includes(state.overall_status);
   try {
-    if (!policy?.adjacentCommand || batch.command !== expandAdjacentCommand(policy, paths)) {
-      errors.push(label + ": adjacent batch command 必须精确运行登记路径");
-    }
+    validateBatchPlan(policy, paths, batch, label, errors);
     checkAdjacentFiles(project, paths, policy?.layout, cleaned);
     for (const file of paths) {
       const absolute = path.resolve(project, file);
-      if (fs.existsSync(absolute) && sha256File(absolute) !== String(batch.test_hashes?.[file] || "").toLowerCase()) {
+      const hash = batch.test_hashes?.[file];
+      if (!/^[0-9a-f]{64}$/i.test(hash) || (fs.existsSync(absolute) && sha256File(absolute) !== hash.toLowerCase())) {
         errors.push(label + ": adjacent test hash 不匹配：" + file);
       }
     }
@@ -748,8 +846,11 @@ function validateAdjacentBatch(project, round, state, data, errors, policy = par
     { git, failedAuditHead } = batchChecks(project, state, errors)) {
   const batch = round?.adjacent_batch;
   const expectedPaths = roundAdjacentPaths(state, round.round);
-  if (!expectedPaths.length) return;
-  if (!policy?.adjacentCommand) {
+  if (!expectedPaths.length) {
+    if (batch) errors.push(`round ${round.round}: 批测缺少对应相邻测试登记`);
+    return;
+  }
+  if (!policy?.adjacentCommand && !policy?.adjacentRunners?.size) {
     errors.push(`round ${round.round}: baseline.md 缺少 Adjacent test command`);
     return;
   }
@@ -763,7 +864,7 @@ function validateAdjacentBatch(project, round, state, data, errors, policy = par
   if (parsed.value && JSON.stringify(parsed.value) !== JSON.stringify(batch)) {
     errors.push(`round ${round.round}: adjacent-batch.md 与 state.json 证据不一致`);
   }
-  if (!batch || !["pass", "fail", "inconclusive"].includes(batch.status)) {
+  if (!batch || !["pass", "fail", "inconclusive", "blocked"].includes(batch.status)) {
     errors.push(`round ${round.round}: 相邻测试批测尚未记录`);
     return;
   }
@@ -775,13 +876,11 @@ function validateAdjacentBatch(project, round, state, data, errors, policy = par
   const resultErrors = [];
   validateBatchResult(batch, expectedPaths, state, resultErrors);
   errors.push(...resultErrors.map(error => `round ${round.round}: ${error}`));
-  if (batch.status === "pass" && round.round === state.current_round && state.current_phase === "round_decision") {
+  if (["pass", "blocked"].includes(batch.status) && round.round === state.current_round && state.current_phase === "round_decision") {
     const head = gitHead(project);
     if (batch.tested_commit !== head) errors.push(`round ${round.round}: 相邻批测已过期，必须在当前 HEAD 重跑`);
   }
-  const logPath = resolveEvidencePath(project, batch.log, errors, `round ${round.round} adjacent batch log`);
-  if (logPath && sha256File(logPath) !== batch.log_sha256) errors.push(`round ${round.round}: adjacent batch 原始日志哈希不匹配`);
-  if (logPath) errors.push(...validateAdjacentLog(project, batch, state, round.round));
+  errors.push(...validateAdjacentLog(project, batch, state, round.round));
 }
 
 function validateRoundRegression(project, round, errors, { requireCurrentHead = true, baseline = parseBaselinePolicy(project), failedAuditHead = null } = {}) {
@@ -870,7 +969,7 @@ function adjacentTestPaths(state, project) {
 }
 
 function validateFinalAdjacentBatch(project, state, data, errors, attempt = state.final_audit_attempt + 1,
-    policy = parseBaselinePolicy(project).policy, { git, failedAuditHead } = batchChecks(project, state, errors)) {
+    policy = parseBaselinePolicy(project).policy, { git, failedAuditHead } = batchChecks(project, state, errors), allowBlocked = false) {
   const batches = state.final_audit?.preflight_batches;
   const batch = (Array.isArray(batches) ? batches : []).find((item) => item?.attempt === attempt);
   // Freeze the selection, including an empty plan. A later change to a formal
@@ -906,10 +1005,10 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
   const resultErrors = [];
   validateBatchResult(batch, paths, state, resultErrors);
   errors.push(...resultErrors.map(error => `final audit attempt ${attempt}: ${error}`));
-  const logPath = resolveEvidencePath(project, batch.log, errors, `final audit attempt ${attempt} adjacent batch log`);
-  if (logPath && sha256File(logPath) !== batch.log_sha256) errors.push(`final audit attempt ${attempt}: 原始日志哈希不匹配`);
-  if (logPath) errors.push(...validateAdjacentLog(project, batch, state));
-  if (batch.status !== "pass") errors.push(`final audit attempt ${attempt}: 全历史相邻测试批测尚未通过（${batch.status}）`);
+  errors.push(...validateAdjacentLog(project, batch, state));
+  if (batch.status !== "pass" && !(allowBlocked && batch.status === "blocked")) {
+    errors.push(`final audit attempt ${attempt}: 全历史相邻测试批测尚未通过（${batch.status}）`);
+  }
   return paths;
 }
 
@@ -1006,7 +1105,7 @@ function validateVerificationEvidence(project, finding, config, filename, expect
       const counts = regression.test_counts;
       if (!counts || !["total", "passed", "failed", "skipped"].every((key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0) ||
           counts.passed < 1 || counts.failed !== 0 || counts.passed + counts.failed + counts.skipped !== counts.total) {
-        errors.push("impacted test_counts 无效或包含失败/零测试");
+        errors.push("impacted test_counts 无效或包含失败/零测试，regression.test_counts 须含非负整数 total/passed/failed/skipped");
       }
       const regressionLog = resolveEvidencePath(project, regression.log, errors, "impacted regression log");
       if (regressionLog && !hasRunMarkers(regressionLog, baseline.policy.impactedCommand, 0)) errors.push("impacted regression log 的 COMMAND 与命令不符或缺少唯一的 EXIT_CODE=0");
@@ -1024,7 +1123,7 @@ function validateVerificationEvidence(project, finding, config, filename, expect
 
   const verificationFull = evidence.full_test_suite;
   if (verificationFull) {
-    errors.push(...validateFullRun(project, verificationFull, baseline.policy, "verification full evidence", expectedHeadTree));
+    errors.push(...validateFullRun(project, verificationFull, baseline.policy, "verification full evidence (full_test_suite)", expectedHeadTree));
     validateTestedCommit(git, verificationFull.tested_commit, verificationFull.tree_hash_after, "verification full evidence", errors);
     if (regression?.log !== verificationFull.log) errors.push("regression.log 必须与 verification full log 一致");
   }
@@ -1036,7 +1135,7 @@ function validateVerificationEvidence(project, finding, config, filename, expect
   }
   if (regression?.scope === "full") {
     if (!verificationFull || regression.command !== verificationFull.command) {
-      errors.push("regression.scope=full 时必须提供同一命令的 verification full evidence");
+      errors.push("regression.scope=full 时必须提供同一命令的 verification full evidence (full_test_suite)");
     } else {
       for (const key of ["tested_commit", "tree_hash_before", "tree_hash_after"]) {
         if (key in regression && (typeof regression[key] !== "string" ||
@@ -1130,6 +1229,7 @@ module.exports = {
   adjacentTestPaths,
   validateAdjacentPaths,
   expandAdjacentCommand,
+  adjacentGroups,
   roundAdjacentPaths,
   hasExactCommand,
   hasRunMarkers,
@@ -1138,10 +1238,14 @@ module.exports = {
   findingLogs,
   validateFindingLogs,
   validateBatchResult,
+  validateBatchPlan,
+  batchRuns,
   validateAdjacentLog,
   validateAdjacentHistory,
   batchChecks,
   adjacentReportPath,
+  adjacentReportText,
+  adjacentArchives,
   isAdjacentReportName,
   validateAdjacentPromotions,
   sha256File,

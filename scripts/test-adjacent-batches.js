@@ -113,6 +113,23 @@ test("round plan runs only that round; aggregate detects a regression in an earl
   const archived = fs.readFileSync(path.join(p.root, ".review-evidence/round-2/final-audit/attempt-1/adjacent-batch-attempt-1.md"), "utf8");
   assert.match(archived, /"status": "fail"/);
   assert.equal(fs.existsSync(path.join(p.root, aggregate.log)), true);
+  fs.unlinkSync(path.join(p.root, aggregate.log));
+  assert.match(p.errors(), /日志.*缺失/);
+});
+
+test("legacy inconclusive runs cannot hide a known failure or failure owner", t => {
+  const p = project(t);
+  const { command } = p.plan("round");
+  const log = ".review-evidence/unavailable.log";
+  p.write(log, "COMMAND=" + command + "\nEXIT_CODE=1\n");
+  const record = (failed, ...extra) => p.cli("record-adjacent-batch", "--status", "inconclusive", "--reason", "runner unavailable",
+    "--command", command, "--exit-status", "1", "--tree-hash", policy.gitTree(p.root, "HEAD"),
+    "--tested-commit", p.git("rev-parse", "HEAD"), "--log", log, "--test-count", "1", "--failed-count", failed, ...extra);
+  assert.throws(() => record("1"), /--status fail/);
+  assert.throws(() => record("0", "--failed-finding", "R2-F001-FUNC"), /--status fail/);
+  assert.ok(!p.readState().rounds[1].adjacent_batch);
+  record("0");
+  assert.equal(p.roundErrors(2), "");
 });
 
 test("an exhausted audit validates the preflight against its own commit and selection", t => {
@@ -154,6 +171,66 @@ test("aggregate evidence rejects stale HEAD, changed tests, mismatched command a
 });
 
 for (const scope of ["round", "all"]) {
+  test("a retry interrupted after replacing the " + scope + " report may resume only with the same evidence", t => {
+    const p = project(t);
+    const record = scope === "all" ? p.record : p.recordRound;
+    const errors = scope === "all" ? p.errors : () => p.roundErrors(2);
+    const first = p.execute(scope);
+    record(first);
+    const before = p.readState(), data = p.readData();
+    const second = p.execute(scope);
+    record(second);
+    p.save(before, data); // Report replaced, state not yet persisted.
+    assert.throws(() => record(first), /独立运行|不一致/);
+    assert.throws(() => record(p.execute(scope)), /独立运行|不一致/);
+    record(second);
+    assert.equal(errors(), "");
+    assert.throws(() => record(first), /独立运行/);
+    assert.throws(() => record(second), /独立运行/);
+  });
+
+  test("interrupted " + scope + " archive resumes once without reusing any run", t => {
+    const p = project(t);
+    const final = scope === "all";
+    const record = final ? p.record : p.recordRound;
+    const errors = final ? p.errors : () => p.roundErrors(2);
+    const block = () => p.cli(...(final ? ["record-final-adjacent-batch", "--attempt", "1"] : ["record-adjacent-batch"]),
+      "--status", "blocked", "--reason", "offline");
+    const dir = ".review-evidence/round-2/" + (final ? "final-audit/attempt-1/" : "");
+    const report = () => fs.readFileSync(path.join(p.root, dir, "adjacent-batch.md"));
+    const archive = n => dir + "adjacent-batch-attempt-" + n + ".md";
+    block();
+    const other = report();
+    const first = p.execute(scope);
+    record(first);
+    const original = report();
+    // The previous round may still have a report for the same audit attempt.
+    const old = archive(1).replace("round-2/", "round-1/");
+    p.write(old, original);
+    p.write(old.replace("-attempt-1.md", ".md"), original);
+    assert.match(errors(), /独立运行/);
+    fs.unlinkSync(path.join(p.root, old));
+    // Order by numeric suffix even when previously archived numbers have gaps.
+    p.write(archive(9), original);
+    p.write(archive(10), other);
+    assert.match(errors(), /独立运行/);
+    p.write(archive(9), other);
+    p.write(archive(10), Buffer.concat([original, Buffer.from("changed\n")]));
+    assert.match(errors(), /独立运行/);
+    // Simulate interruption just after the archive copy, before report replacement.
+    p.write(archive(10), original);
+    assert.equal(errors(), "");
+    assert.throws(() => record(first), /独立运行/);
+    record(p.execute(scope));
+    assert.equal(errors(), "");
+    assert.deepEqual(fs.readFileSync(path.join(p.root, archive(10))), original);
+    assert.equal(fs.existsSync(path.join(p.root, archive(11))), false);
+    assert.throws(() => record(first), /独立运行/);
+    const next = report();
+    block();
+    assert.deepEqual(fs.readFileSync(path.join(p.root, archive(11))), next);
+  });
+
   test("archived " + scope + " pass cannot replace a failure by path or copied run ID", t => {
     const p = project(t);
     const record = scope === "all" ? p.record : p.recordRound;
@@ -215,8 +292,8 @@ test("the history index distinguishes independent files, hard links and copied r
   const check = () => {
     const errors = [];
     policy.validateAdjacentHistory(p.root, {
-      rounds: [{ round: 1, adjacent_batch: { log: left } }],
-      final_audit: { preflight_batches: [{ attempt: 1, log: right }] },
+      rounds: [{ round: 1, adjacent_batch: { log: left, log_sha256: policy.sha256File(path.join(p.root, left)) } }],
+      final_audit: { preflight_batches: [{ attempt: 1, log: right, log_sha256: policy.sha256File(path.join(p.root, right)) }] },
     }, errors);
     return errors.join("\n");
   };
@@ -403,6 +480,216 @@ test("Cargo requires explicit target selectors or a path-aware runner", (t) => {
   const plan = p.plan("all");
   assert.equal(plan.command, "node run-adjacent.js " + plan.test_paths.join(" "));
 });
+
+function mixedProject(t) {
+  const p = project(t);
+  const state = p.readState();
+  const data = p.readData();
+  const tests = ["a_adjacent.rs", "b_adjacent.spec.ts", "c_adjacent_test.java"].map(
+    name => "tests/review/verifications/r2_f001_" + name);
+  for (const file of tests) p.write(file, "fixture\n");
+  data.findings[1].adjacent_tests = tests;
+  state.adjacent_registry = state.adjacent_registry.filter(entry => entry.round === 1);
+  for (const file of tests) state.adjacent_registry.push({ test_path: file, finding_id: data.findings[1].id, round: 2 });
+  p.save(state, data);
+  const file = ".review-evidence/baseline.md";
+  const baseline = fs.readFileSync(path.join(p.root, file), "utf8");
+  const config = [
+    "- Adjacent test command .rs: node .review-evidence/adapter.js rust {test_stems}",
+    "- Adjacent selector flag .rs: --test",
+    "- Adjacent test command .ts: node .review-evidence/adapter.js unexpected {test_paths}",
+    "- Adjacent test command .spec.ts: node .review-evidence/adapter.js ts {test_paths}",
+    "- Adjacent test command .java: node .review-evidence/adapter.js java {test_paths}",
+  ];
+  p.write(file, baseline + config.join("\r\n") + "\r\n");
+  p.write(".review-evidence/adapter.js", `
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const [kind, ...args] = process.argv.slice(2);
+    const expected = ${JSON.stringify(tests)}[["rust", "ts", "java"].indexOf(kind)];
+    assert.deepEqual(args, kind === "rust" ? ["--test", require("node:path").parse(expected).name] : [expected]);
+    assert.equal(fs.readFileSync(expected, "utf8").trim(), "fixture");
+    console.log("checked", expected);
+  `);
+  return { ...p, tests, file, baseline, config };
+}
+
+test("mixed plans route every path exactly once, prefer longest suffix and reject missing or duplicate routes", t => {
+  const p = mixedProject(t);
+  const only = p.baseline.replace("- Adjacent test command: node --test {test_paths}", "");
+  p.write(p.file, only + p.config.join("\n"));
+  assert.throws(() => p.plan("all"), /未配置匹配/);
+  const plan = p.plan("round");
+  assert.equal(plan.command, null);
+  assert.deepEqual(plan.groups.flatMap(group => group.test_paths), p.tests);
+  assert.match(plan.groups[1].command, /adapter\.js ts /);
+  p.write(p.file, only + p.config.concat(p.config[0]).join("\n"));
+  assert.throws(() => p.plan("round"), /重复定义/);
+  const cargo = only + "- Adjacent test command: cargo test {test_stems}\n- Adjacent selector flag: --test\n";
+  p.write(p.file, cargo);
+  assert.throws(() => p.plan("round"), /Rust/);
+  p.write(p.file, cargo + p.config.slice(2).join("\n"));
+  assert.equal(p.plan("round").groups[0].command, "cargo test --test r2_f001_a_adjacent");
+});
+
+test("grouped round and audit runs bind selectors, per-run counts, original logs and snapshot", t => {
+  const p = mixedProject(t);
+  const out = ".review-evidence/round-2/mixed";
+  const manifest = out + "/runs.json";
+  const record = (counts, file = manifest) => p.cli("record-adjacent-batch", "--status", "pass", "--runs", file, "--counts", counts);
+  assert.throws(() => p.cli("run-adjacent", "--out", "../outside"), /--out/);
+  p.cli("run-adjacent", "--scope", "round", "--out", out);
+  const result = JSON.parse(fs.readFileSync(path.join(p.root, manifest)));
+  assert.deepEqual(result.runs.map(run => run.exit_status), [0, 0, 0]);
+  assert.throws(() => p.cli("run-adjacent", "--out", out), /EEXIST/);
+  assert.throws(() => record("3/0"), /--counts/);
+  assert.throws(() => record("2/0,0/0,1/0"), /覆盖全部/);
+  const partial = out + "/partial.json";
+  p.write(partial, JSON.stringify({ ...result, runs: result.runs.slice(0, 2) }));
+  assert.throws(() => record("1/0,1/0", partial), /运行回执/);
+  const errors = [];
+  policy.validateBatchPlan(policy.parseBaselinePolicy(p.root).policy, p.tests, { runs: result.runs.slice(0, 2) }, "mixed", errors);
+  assert.match(errors.join(), /精确运行/);
+  p.write(p.tests[0], "edited\n");
+  assert.throws(() => record("1/0,1/0,1/0"), /测试哈希/);
+  p.write(p.tests[0], "fixture\n");
+  record("1/0,1/0,1/0");
+  assert.equal(p.roundErrors(2), "");
+  assert.throws(() => record("1/0,1/0,1/0"), /独立运行/);
+  const final = (file) => p.cli("record-final-adjacent-batch", "--attempt", "1", "--status", "pass",
+    "--runs", file, "--counts", "2/0,1/0,1/0,1/0");
+  assert.throws(() => final(manifest), /范围/);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  execFileSync(process.execPath, [CLI, "run-adjacent", "--scope", "all", "--out", out + "-all"], { cwd: p.root, env });
+  final(out + "-all/runs.json");
+  assert.equal(p.errors(), "");
+  const report = ".review-evidence/round-2/adjacent-batch.md";
+  const original = fs.readFileSync(path.join(p.root, report), "utf8");
+  const blocked = () => p.cli("record-adjacent-batch", "--status", "blocked", "--reason", "offline");
+  p.write(report, original.replace('"status": "pass"', '"status": "fail"'));
+  assert.throws(blocked, /state.json.*不一致/);
+  p.write(report, original);
+  const pristine = fs.readFileSync(path.join(p.root, result.runs[1].log));
+  p.write(result.runs[1].log, "changed\n");
+  assert.match(p.roundErrors(2), /日志哈希/);
+  assert.throws(blocked, /保留上次/);
+  p.write(result.runs[1].log, pristine);
+  p.write(".review-evidence/round-2/adjacent-batch-attempt-1.md", original);
+  assert.throws(() => record("1/0,1/0,1/0"), /独立运行/);
+  blocked();
+  assert.equal(fs.existsSync(path.join(p.root, ".review-evidence/round-2/adjacent-batch-attempt-2.md")), false);
+  assert.equal(p.roundErrors(2), "");
+  p.write(result.runs[1].log, "damaged archive\n");
+  assert.match(p.errors(), /日志哈希/);
+});
+
+test("an unregistered old manifest cannot replace a later failure after adjudication", t => {
+  const p = mixedProject(t);
+  const early = ".review-evidence/early";
+  const late = ".review-evidence/late";
+  const adapter = path.join(p.root, ".review-evidence/adapter.js");
+  fs.appendFileSync(adapter, "\nif (kind === 'ts' && fs.existsSync('.review-evidence/fail')) process.exit(1);\n");
+  const record = (dir, status, counts, ...more) => p.cli("record-adjacent-batch", "--runs", dir + "/runs.json",
+    "--status", status, "--counts", counts, ...more);
+  p.cli("run-adjacent", "--out", early);
+  p.write(".review-evidence/fail", "1");
+  assert.throws(() => p.cli("run-adjacent", "--out", late), error => error.status === 1);
+  record(late, "fail", "1/0,1/1,1/0", "--failed-finding", "R2-F001-FUNC");
+  p.adjudicate();
+  assert.throws(() => record(early, "pass", "1/0,1/0,1/0"), /门禁/);
+  fs.unlinkSync(path.join(p.root, ".review-evidence/fail"));
+  p.cli("run-adjacent", "--out", late + "-retry");
+  record(late + "-retry", "pass", "1/0,1/0,1/0");
+  assert.equal(p.roundErrors(2), "");
+});
+
+test("an interrupted single group cannot be submitted as a standalone legacy command", t => {
+  const p = project(t);
+  const file = ".review-evidence/baseline.md";
+  p.write(file, fs.readFileSync(path.join(p.root, file), "utf8").replace("node --test {test_paths}", "node .review-evidence/runner.js {test_paths}"));
+  p.write(".review-evidence/runner.js", "require('node:fs').writeFileSync('generated.txt','generated');\n");
+  const out = ".review-evidence/single";
+  assert.throws(() => p.cli("run-adjacent", "--out", out), /干净的工作区/);
+  fs.unlinkSync(path.join(p.root, "generated.txt"));
+  const log = ".review-evidence/copied.log";
+  fs.copyFileSync(path.join(p.root, out, "group-1.log"), path.join(p.root, log));
+  assert.throws(() => p.recordRound({ ...p.plan("round"), log, testCount: 2 }), /--runs/);
+  assert.ok(!p.readState().rounds[1].adjacent_batch);
+});
+
+test("a dirty checkout interrupts a plan but preserves completed failures for adjudication only", t => {
+  const p = mixedProject(t);
+  p.write(p.tests[0], "bad fixture\n");
+  fs.appendFileSync(path.join(p.root, ".review-evidence/adapter.js"), "\nif (kind === 'ts') fs.writeFileSync('generated.txt', 'build output');\n");
+  const out = ".review-evidence/interrupted";
+  assert.throws(() => p.cli("run-adjacent", "--out", out), /干净的工作区/);
+  const manifest = out + "/runs.json";
+  const partial = JSON.parse(fs.readFileSync(path.join(p.root, manifest)));
+  assert.match(partial.interruption, /干净的工作区/);
+  assert.deepEqual(partial.runs.map(run => run.exit_status), [1, 0]);
+  fs.unlinkSync(path.join(p.root, "generated.txt"));
+  const record = (status, ...extra) => p.cli("record-adjacent-batch", "--runs", manifest, "--counts", "1/1,1/0",
+    "--status", status, "--failed-finding", "R2-F001-FUNC", ...extra);
+  for (const status of ["pass", "inconclusive"]) assert.throws(() => record(status, "--reason", "dirty"), /中断/);
+  assert.throws(() => record("fail"), /--reason/);
+  record("fail", "--reason", "TS wrote a generated file");
+  const round = p.readState().rounds[1];
+  assert.equal(round.gate_failure_pending, true);
+  assert.equal(round.adjacent_batch.interruption, partial.interruption);
+  assert.deepEqual(round.adjacent_batch.test_paths, p.tests);
+  assert.equal(p.roundErrors(2), "");
+});
+
+test("an interrupted plan cannot be registered as passing even when every runner exited zero", t => {
+  const p = mixedProject(t);
+  fs.appendFileSync(path.join(p.root, ".review-evidence/adapter.js"), "\nif (kind === 'java') fs.writeFileSync('generated.txt', 'build output');\n");
+  const out = ".review-evidence/interrupted";
+  assert.throws(() => p.cli("run-adjacent", "--out", out), /干净的工作区/);
+  fs.unlinkSync(path.join(p.root, "generated.txt"));
+  assert.throws(() => p.cli("record-adjacent-batch", "--runs", out + "/runs.json", "--counts", "1/0,1/0,1/0",
+    "--status", "pass"), /中断/);
+  assert.ok(!p.readState().rounds[1].adjacent_batch);
+});
+
+test("a failing first runner cannot be masked by later passes, and pending failures cannot become blocked", t => {
+  const p = mixedProject(t);
+  p.write(p.tests[0], "bad fixture\n");
+  const out = ".review-evidence/mixed-fail";
+  assert.throws(() => p.cli("run-adjacent", "--out", out), error => error.status === 1 && /EXIT_CODE=1/.test(error.stdout));
+  const runs = out + "/runs.json";
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(p.root, runs))).runs.map(r => r.exit_status), [1, 0, 0]);
+  const record = (...args) => p.cli("record-adjacent-batch", "--runs", runs, ...args);
+  assert.throws(() => record("--status", "pass", "--counts", "1/0,1/0,1/0"), /退出码/);
+  assert.throws(() => record("--status", "fail", "--counts", "1/1,1/0,1/0", "--failed-finding", "R1-F001-FUNC"), /failed-finding/);
+  record("--status", "fail", "--counts", "1/1,1/0,1/0", "--failed-finding", "R2-F001-FUNC");
+  assert.equal(p.roundErrors(2), "");
+  assert.throws(() => p.cli("record-adjacent-batch", "--status", "blocked", "--reason", "offline"), /adjudication/);
+});
+
+for (const scope of ["round", "all"]) {
+  test("a real failure and a runner outage in the same " + scope + " batch must go to adjudication", t => {
+    const p = mixedProject(t);
+    p.write(p.tests[0], "bad fixture\n");
+    fs.appendFileSync(path.join(p.root, ".review-evidence/adapter.js"), "\nif (kind === 'java') process.exit(2);\n");
+    const out = ".review-evidence/combined";
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, [CLI, "run-adjacent", "--scope", scope, "--out", out], { cwd: p.root, env });
+    assert.equal(result.status, 1);
+    const final = scope === "all";
+    const runs = out + "/runs.json";
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(p.root, runs))).runs.slice(-3).map(r => r.exit_status), [1, 0, 2]);
+    const record = (...flags) => p.cli(...(final ? ["record-final-adjacent-batch", "--attempt", "1"] : ["record-adjacent-batch"]),
+      "--runs", runs, "--counts", (final ? "2/0," : "") + "1/1,1/0,0/0", "--failed-finding", "R2-F001-FUNC", ...flags);
+    assert.throws(() => record("--status", "fail"), /--reason/);
+    assert.throws(() => record("--status", "inconclusive", "--reason", "offline"), /status/);
+    record("--status", "fail", "--reason", "JVM unavailable");
+    assert.equal(p.readState().rounds[1].gate_failure_pending, true);
+    if (final) assert.match(p.errors(), /尚未通过（fail）/);
+    else assert.equal(p.roundErrors(2), "");
+  });
+}
 
 test("project selectors use one flag per stem and reject collisions and unsafe layouts", (t) => {
   const p = project(t);

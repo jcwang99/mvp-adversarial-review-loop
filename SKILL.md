@@ -21,7 +21,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 | 其他评审领域 | 各自的领域代码，见 §4 | 未单配的领域继承 `review`，如 `SEC` 得到 `model-a` |
 | 主代理及流程角色 | `main`、`replay`、`challenge`、`reinforce`、`repair`、`verification`、`final-audit` | 逐角色取值，本例均为 `null` |
 
-`agents/openai.yaml` 提供技能选择器的显示信息和默认提示。角色模型设置保存在被评审项目的 `.review-evidence/review-config.json`。指定模型不可用时，向用户说明受影响角色和实际回退方式。模型回退仍须满足 §3 的独立会话要求。首次运行接阶段手册 §0 填写 baseline，已有运行沿用原配置。
+`agents/openai.yaml` 提供技能选择器的显示信息和默认提示。角色模型设置保存在被评审项目的 `.review-evidence/review-config.json`。派发前核实角色能否读写分配目录、运行命令及提交。指定模型缺少该角色能力时，说明受影响角色与可行回退，遵守用户的模型限制，无法满足时如实记录阻塞。模型回退仍须满足 §3 的独立会话要求。首次运行接阶段手册 §0 填写 baseline，已有运行沿用原配置。
 
 ## 1. 测试与证据
 
@@ -36,7 +36,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 | 常规轮末 | 当前 HEAD 的 full 证据，先检查复用 | 无额外 full | 无额外 full |
 | 每次终审 | 同一位审计代理在盲扫落盘后运行一次 full | 同左 | 同左 |
 
-轮末复用条件见 `references/phase-playbooks.md` §5.2。风险不明按高风险处理。每个修复仍须先证明 RED，提交前通过适用的代码质量门禁。`already_fixed` 的例外和高风险路径见 `references/tdd-and-commit.md`。相邻测试由主代理按轮及终审 attempt 单独批测。
+轮末复用条件见 `references/phase-playbooks.md` §5.2。风险不明按高风险处理。每个修复仍须先证明 RED，提交前通过适用的代码质量门禁。`already_fixed` 的例外和高风险路径见 `references/tdd-and-commit.md`。混合仓库在 baseline 按文件后缀配置相邻命令。主代理按轮及终审 attempt 分别检查 `adjacent-plan`，用 `run-adjacent` 分组实跑并按日志登记，见阶段手册 §5.3。
 
 - 主代理及所有子代理从第一次测试或质量检查起，统一用 `reviewctl run-logged` 写入分配的独立日志。终端截断时查同一次运行的日志和计数，仍在执行就续等原会话。格式见 `references/evidence-structure.md` 的“实跑日志”。主代理核对原始输出、commit/tree、计数和风险判断，再用 `reviewctl` 登记。
 - 默认串行。并行需用户明确授权并隔离 worktree。baseline 开启 `bounded` 后，可在各自分支并行实现和预检，再按 finding 依次集成、提交和独立验证。候选提升条件见阶段手册 §3.0。
@@ -51,7 +51,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 | `adjudication` | 筛查、去重、分配标准 ID、检查证据、裁决、复核更早轮次 deferred | 独立复现审查代理；必须范围内的挑战代理；必要时补强代理 | 有 accepted → `repair`；否则 → `round_decision` |
 | `repair` | 一次一个 finding，检查 RED 和提交 | 实现代理 | `verification`；`cannot_fix`/`blocked` 时进入 `adjudication` 重新裁决，或登记未解决后 `round_decision` |
 | `verification` | 检查证据、更新 finding 状态 | 验证代理（不能是实现者） | `inconclusive` 可按手册 §4 显式重开 `verification` 一次，`fail` 回 `repair`。新回归进 `adjudication`，其余待修项进 `repair`，全部终结后进 `round_decision` |
-| `round_decision` | 计数、判断提前收敛/轮次上限 | 无 | 门禁失败回 `adjudication`，通过后进入 `review`、`final_audit` 或终审重入后的 `report` |
+| `round_decision` | 计数、判断提前收敛/轮次上限 | 无 | 门禁失败回 `adjudication`，通过后进入 `review`、`final_audit` 或终审重入后的 `report`。相邻批测 `blocked` 可重测或转 `report` 报告 `INCOMPLETE` |
 | `final_audit` | 提供盲扫材料、保存两阶段结果 | 未参与过本流程的新审计代理 | 无新问题或审计失败 → `report`；有新问题 → `adjudication` |
 | `report` | 收敛判定、报告、清理、还原指令文件 | 无 | 结束 |
 
@@ -108,6 +108,8 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 |---|---|
 | 所有 `accepted` finding 均已验证通过 | `CONVERGED` |
 | 至少一项 `accepted` 因用户改动记为 `blocked_by_user_changes`，每项均有手工合并建议，其余 `accepted` 均已验证通过 | `CONVERGED_WITH_MANUAL_MERGE` |
+
+相邻批测确实无法执行时，按阶段手册 §5.3 登记 `blocked` 和实际原因。即使首轮也能直接进入 `report` 以 `INCOMPLETE` 收尾。不得用单项验证、部分通过或人工补写日志代替聚合通过。已发生测试失败仍须先独立裁决。
 
 **`INCOMPLETE` 按任一原因判定。** 收尾时，只要有一项共享条件未满足，或仍有 `accepted` finding 无法按表中任一行结案，即报告 `INCOMPLETE`。未解决的 `inconclusive` 仍可进入终审。若终审发现新 `accepted` 且仍有预算，先按阶段手册 §6.3 续评；预算耗尽后仍缺少通过的复审或终审，即以 `INCOMPLETE` 收尾。
 

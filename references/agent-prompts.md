@@ -6,6 +6,18 @@
 
 向每个需要运行测试的会话发送填好路径和项目命令的 `reviewctl run-logged --log "日志路径" --command "项目命令"`。质量检查加 `--quality`。这条规则也适用于探索性试跑和初次复现。遇到截断先读分配的日志或同次运行的报告，交接时附退出码、计数和日志路径。
 
+下发给每位执行者的通用约束如下。把方括号替换为实际值，按所用 shell 保留一条自检命令。
+
+~~~text
+先切换到分配的 [工作目录绝对路径]，用 git rev-parse --show-toplevel 核对真实根目录。
+用主代理提供的绝对路径自检，脚本无需复制到 worktree。
+PowerShell 用 & "[Node 可执行文件绝对路径]" "[reviewctl.js 绝对路径]" help
+cmd 或 POSIX shell 用 "[Node 可执行文件绝对路径]" "[reviewctl.js 绝对路径]" help
+所有写入、补丁、测试和构建均指定分配目录。只读角色只写允许的证据或临时测试。候选不得改主树或在主树构建。
+仅用下发的 run-logged 命令生成日志。禁止手写、拼接、复制其他运行标记或声称未落盘的日志。返回前确认文件存在，核对原始输出、退出码和路径。
+脚本、工作目录或工具链有误时，交付原始报错与阻塞原因，保留现场。不得伪造测试结果或重置用户改动。
+~~~
+
 按[项目测试契约](evidence-structure.md#项目测试契约)把 `<root>` 和文件名换成实际值，示例只展示默认布局。附上对应的项目命令、缓存环境及磁盘预算。实现和验证还需要 severity、高风险路径、focused/impacted/fast/full 与质量命令、基线结果、长测 ID 和原始尺度。使用项目依赖和隔离数据，命令若会改写持久数据或触发未授权外部操作，记录阻塞。仅回传结论、证据路径和缺口。盲扫只摘录允许的输入和通用规则，主代理保存会话身份，不给审计会话读取历史证据的入口。
 
 ## 目录
@@ -417,7 +429,7 @@ blockers: []
 
 ## 5. 实现代理（Implementation Agent）
 
-发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。bounded 候选按阶段手册 §3.0 替换正式提交和交付要求。确认 RED 并在分配的分支提交候选后，再在该 worktree 对候选 HEAD 用 `run-logged --candidate` 预检。测试按 progressive / default / full-everywhere 分别用 fast / impacted / full，适用的质量命令另加 `--quality`，baseline 已明确 `not_applicable` 时省略。返回完整 SHA、变更路径和本次预检日志。主代理负责提升，集成后再走正式门禁。
+发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。bounded 候选按阶段手册 §3.0 替换正式提交和交付要求。先在候选根目录执行主代理从 `optimistic-start` 取得的 `optimistic-check` 命令，核对分支和 attempt。只显式暂存源码、正式测试及必要配置，排除证据和临时用例。确认 RED 并在分配的分支提交候选后，再在该 worktree 对候选 HEAD 用 `run-logged --candidate` 预检。测试按 progressive / default / full-everywhere 分别用 fast / impacted / full，适用的质量命令另加 `--quality`，baseline 已明确 `not_applicable` 时省略。返回完整 SHA、变更路径和本次预检日志。主代理负责提升，集成后再走正式门禁。
 
 正式实现报告写入 finding 目录的 `implementation-result.md`。记录 RED、GREEN、正式测试路径和提交；按 `evidence-structure.md` 的 `Reviewctl GREEN Evidence` 格式保存机器证据。手工复现写明 Manual 步骤。与用户改动无法安全分离时，报告 `prepared` 并提供 `Manual Merge Guidance`（冲突文件、补丁、合并步骤、验证命令和风险）。
 

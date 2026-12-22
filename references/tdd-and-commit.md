@@ -101,6 +101,10 @@
 
 ## 工作区与暂存隔离
 
+正式修复的顺序为 RED → 修改并只暂存该项 → GREEN 和质量检查 → 写实现报告 → `guard-commit` → 提交 → `record-implementation` → 独立验证。提交前的 clean 指实际参与测试的内容与待提交的索引树一致。对照 `git diff`、`git status --short` 和运行前后的 `git write-tree`，排除未暂存源码及额外产物的影响。存在无法隔离的用户改动时按下文处理。提交后核对 `git rev-parse "HEAD^{tree}"` 与被测树相同。
+
+bounded 只并行候选开发和预检。先提交候选，再在候选 HEAD 上预检。提升把候选应用到正式工作区和暂存区，随后从正式 GREEN 开始执行以上步骤。当前项独立验证并登记结束后再提升下一项。
+
 实现代理在开始和提交前各执行一次 `git status --short`，对照基线检查 `git diff --cached` 和 `git diff`。只暂存当前 finding 的明确路径，禁止 `git add -A`、`git commit -am` 或直接取消、覆盖用户暂存。已有用户暂存时优先在独立 worktree 或临时索引中隔离修复，守卫和提交使用同一隔离索引。操作前须确认能分别保存和恢复用户的暂存版、工作区版及暂存状态，完成后逐项核对。无法确认时保留现场，按下文登记 `prepared` 和 `blocked_by_user_changes`。
 
 进入 repair 时，`reviewctl` 在 `repair_baseline_index` 记录 HEAD、逐文件暂存差异和暂存版与工作区是否一致。若同一文件的两版不同（如 `MM`），即使修复块不重叠，`guard-commit` 也拒绝分块替换该文件。守卫只读，无法恢复已丢失的暂存内容。缺少基线、HEAD 变化、重叠或对齐有歧义、二进制或文件类型及模式变化时也会拒绝，禁止重建基线绕过检查。

@@ -118,6 +118,21 @@ tests/                                      # 项目测试目录
 
 以上都要按项目核实。例如 Cargo 需要实际注册目标，Gradle 需能定位对应类。对需要与源码同包的 Go 测试等，在隔离环境内按路径映射、编译和运行。项目入口须覆盖且只执行传入清单，漏项、歧义、零用例或任一失败都返回非零。使用已有脚本或隔离的临时入口，避免给日常配置遗留临时引用。没有可靠选择方式时记录阻塞或按验证阶段说明无法生成相邻用例的理由。
 
+### 混合仓库
+
+按文件后缀分别声明命令与选项。以下行替换基线里的两行默认相邻配置。先核实 Cargo manifest 已注册相应目标，Vitest 能发现临时用例，JVM 入口能编译并运行传入的文件。示例中的路径和工具仅在项目已具备这些入口时可用。
+
+~~~text
+- Adjacent test command .rs: cargo test --manifest-path .review-evidence/harness/Cargo.toml {test_stems}
+- Adjacent selector flag .rs: --test
+- Adjacent test command .spec.ts: npx vitest run {test_paths}
+- Adjacent test command .java: node .review-evidence/run-jvm.js {test_paths}
+~~~
+
+按大小写精确匹配最长后缀。无后缀的命令可作默认值，选项只对相同后缀生效。未匹配的文件、重复配置和同组重名选择器会报错。CLI 先按相同命令和选项合并，按排序后首个文件的出现顺序输出 `groups`。为兼容 Windows 默认命令行，各平台按 7,600 字符上限顺序拆组。拆分前检查同一命令下的全部选择器，避免重复选取。旧单命令记录仍按原方式复核。仅一组时也输出顶层 `command`，空计划与多组的顶层 `command` 均为 `null`，是否跳过取决于 `test_paths` 是否为空。运行和登记见[阶段手册 §5.3](phase-playbooks.md#53-相邻批测与终审前聚合)。
+
+恢复旧运行时保留原 baseline 和历史日志的副本，核实新增后缀不会改变已通过批次的命令。补充缺少的路由后先运行 `validate`。如果本轮已用 `record-round-regression --reuse` 复用 full，修改 baseline 会使本轮复用失效。按[阶段手册 §5.2](phase-playbooks.md#52-决策)在当前 HEAD 实跑并重新登记 full，无需为此重跑历史轮次。再核对 round 和 all 清单，用新目录重跑受影响的批测。不要移除 registry 条目或改写旧报告。
+
 ### 临时文件
 
 每个临时测试文件位于对应子目录的第一层。缓存子目录（如 `__pycache__`）不参与登记，编译输出另放隔离目录。将表中的 ID 填入所选模板的 `{name}`。角色用小写代码，如 `func`，inbox 目录用 `new-inbox` 返回的完整路径。相邻测试沿用原 finding 的轮次和三位编号，按实际验证轮次批测。
@@ -130,6 +145,8 @@ tests/                                      # 项目测试目录
 
 用简短字母、数字、下划线或连字符描述 slug 和 case。先保存标准目录内的 `reproduce.*`，再迁移 accepted 的可执行副本。实现时把回归用例合入正式套件。相邻测试保留至终审，发现问题按阶段手册 §5.3 处理。清理按 §7.3 逐项核对归属与引用。
 
+默认规则接受 `r1_f011_login_adjacent_edge.spec.ts` 和 `r1_f015_sync_adjacent_normal_test.java`。裸 `.java` 需要在 `Test file patterns` 增加 `{name}.java`。候选名中的角色用 `func` 等角色代码，严重性 `p3` 不能充当角色。人工步骤写入 inbox 的 `manual-steps.md`，handoff 的 `reproduction_file` 填字面量 `manual-steps.md`，裁决时复制到标准 finding 目录。适配脚本、临时配置和构建输出放到证据目录或独立临时目录，避免污染项目文件和三个测试目录。
+
 ## 实跑日志
 
 从分配的项目或 worktree 运行，每条命令使用独立的新日志。基线、复现、修复、验证、相邻批测和终审均用同一入口，示例如下。
@@ -138,7 +155,7 @@ tests/                                      # 项目测试目录
 reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm test"
 ~~~
 
-将实际项目命令作为一个完整参数传给 `--command`，使用门禁声明的原命令（相邻批测取 `adjacent-plan` 的展开值）。项目命令须在前台完成测试，输出 UTF-8 并传递失败状态。Windows 默认使用 cmd，POSIX 默认使用 `/bin/sh`。若原命令依赖特定 shell 的语法，用 `--shell pwsh` 或 `--shell bash` 指定解释器，保持 `--command` 原文。从其他目录调用时用 `--project DIR` 指定测试工作目录。质量检查加 `--quality`，乐观候选加 `--candidate` 以记录该 worktree 的 HEAD tree 和本次候选分支 `CANDIDATE_REF`。长测 runtime 标记由实际测试环境输出。
+将实际项目命令作为一个完整参数传给 `--command`，使用门禁声明的原命令（相邻批测取 `adjacent-plan` 的展开值）。项目命令须在前台完成测试，输出 UTF-8 并传递失败状态。Windows 默认使用 cmd，POSIX 默认使用 `/bin/sh`。可用 `--shell pwsh` 指定解释器。Windows 上使用 Bash 时必须指定实际可执行文件的绝对路径，例如 `--shell "C:\Program Files\Git\bin\bash.exe"`，避免启动 WSL。cmd 中的括号不会隔离 `cd`，也不能直接使用 Bash 的行内环境变量赋值。先试跑确认环境、测试发现和退出码，再把单行命令固定到 baseline。从其他目录调用时用 `--project DIR` 指定测试工作目录，不要在 `--command` 里追加 `cd /d`。质量检查加 `--quality`，乐观候选加 `--candidate` 以记录该 worktree 的 HEAD tree 和本次候选分支 `CANDIDATE_REF`。长测 runtime 标记由实际测试环境输出。
 
 运行器先独占创建日志，写入 `COMMAND=`（质量检查为 `QUALITY_COMMAND=`），从启动起将 stdout 和 stderr 直接写入文件。用本次随机 ID 标出 `REVIEWCTL_BEGIN=`，子进程结束后写 `EXIT_CODE=` 和同一 ID 的 `REVIEWCTL_END=`，返回真实退出码。只认运行器头尾，子进程打印的同名行保留为普通输出。报告引用原始文件，不能拼接或补写。复制或改名仍算同一次运行。轮末复用走 `record-round-regression --reuse`，终审必须独立实跑。
 
@@ -191,7 +208,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 `authorization_receipts` 按例外操作名记录登记时适用的授权日志位置、摘要和时间。后续撤销阻止新操作；已有合法记录仍可审计。该字段由命令生成，不手工填写。
 
-`final_audit.preflight_batches` 保存各审计 attempt 的最近一次聚合结果；与 `round-[N]/final-audit/attempt-[K]/adjacent-batch.md` 的 `Reviewctl Final Adjacent Batch Evidence` JSON 一致。字段包括 `attempt`、`round`、`status`、`command`、`tested_commit`、`tree_hash`、`test_paths`、`test_hashes`、`test_count`、`failed_count`、`exit_status`、`log`、`log_sha256`、`failures`、`reason`。同一 attempt 重跑归档旧 JSON 和保留原日志；进入终审要求最新记录 pass 且 commit 为当前 HEAD。具体命令与失败处理见 phase-playbooks.md §5.3。
+本轮的 `rounds[].adjacent_batch` 与终审前的 `final_audit.preflight_batches` 分别对应各自的 `adjacent-batch.md`。共同字段为 `status`、`tested_commit`、`tree_hash`、`test_paths`、`test_hashes` 和 `reason`。终审前额外记录 `round` 和 `attempt`。实跑批次含 `failures`，每组在 `runs[]` 记录路径、命令、退出码、计数、日志和哈希。`batch_id` 与日志头的 `ADJACENT_BATCH` 和清单 ID 一致。`runs.json` 内的 `gate_revision` 对应本轮最近一次未通过门禁后的版本。检测到中断时 `interruption` 记录原因，`runs[]` 只保留有退出码的组。此类清单仅用于登记已知失败。兼容原有单命令登记的顶层字段。未执行的 `blocked` 只记范围和原因，不填虚构结果。终审前阻塞转报告时 `final_audit.blocked_attempt` 指向未启动的编号。重跑归档旧报告并保留原日志。
 
 恢复、派生字段重算及视图重绘见技能目录的 `AGENTS.md`。
 

@@ -20,9 +20,9 @@ let failed = 0;
 const testPolicyFixtures = require('./test-policy-fixtures');
 const testPolicy = require("./lib/test-policy");
 
-function makeProject() {
+function makeProject(initArgs = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reviewctl-"));
-  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["init", "-q", ...initArgs], { cwd: dir });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
   execFileSync("git", ["config", "user.name", "Review Test"], { cwd: dir });
   fs.writeFileSync(path.join(dir, "README.md"), "init\n");
@@ -777,6 +777,14 @@ test("init records max_rounds and generated views", () => {
   assert.match(baseline, /Feature matrix/);
   assert.match(baseline, /Full test command/);
   assert.match(baseline, /High-risk paths/);
+  const warnings = JSON.parse(run(project, ["validate", "--json"])).warnings;
+  const rejected = run(project, ["advance", "--to", "review"], { expectFail: true });
+  for (const message of [warnings.join("\n"), String(rejected.stderr)]) {
+    assert.match(message, /\[TODO\].*Included.*High-risk paths/);
+    assert.match(message, /Long-running test inventory/);
+    assert.match(message, /Expected test count/);
+    assert.match(message, /references\/evidence-structure.md/);
+  }
   fs.unlinkSync(path.join(project, ".review-evidence/review-config.json"));
   run(project, ["init", "--max-rounds", "2", "--user-confirmed"], { expectFail: true });
 });
@@ -2355,7 +2363,7 @@ test("test file naming supports final audit and multiple languages", () => {
   }
 });
 
-test("validate rejects missing RED/GREEN evidence", () => {
+test("registration and validate reject missing RED/GREEN evidence", () => {
   const project = makeProject();
   init(project, 2);
   const evidence = setupAcceptedFinding(project, {
@@ -2363,24 +2371,48 @@ test("validate rejects missing RED/GREEN evidence", () => {
     slug: "r1_f001_auth",
   });
   run(project, ["advance", "--to", "repair"]);
-  write(project, `${evidence}/implementation-result.md`, `# Implementation Result\n\nDetails omitted.\n\n## Reviewctl GREEN Evidence\n\n\`\`\`json\n${JSON.stringify({
-    quality_checks: {
-      status: "not_applicable",
-      command: "not_applicable: no formatter or linter applies to synthetic fixture",
-      reason: "no formatter or linter applies to synthetic fixture",
-    },
-  }, null, 2)}\n\`\`\`\n`);
   write(project, "src/fix.js", "module.exports = 1;\n");
   write(project, "tests/fix.test.js", "// R1-F001-SEC\n");
   execFileSync("git", ["add", "src/fix.js", "tests/fix.test.js"], { cwd: project });
   execFileSync("git", ["commit", "-qm", "fix(review): R1-F001-SEC"], { cwd: project });
   const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
-  run(project, [
-    "record-implementation", "--id", "R1-F001-SEC", "--status", "fixed",
-    "--commit", commit, "--test", "tests/fix.test.js",
-  ]);
-  const validation = run(project, ["validate"], { expectFail: true });
-  assert.notEqual(validation.status, 0);
+  const record = status => ["record-implementation", "--id", "R1-F001-SEC", "--status", status,
+    "--commit", commit, "--test", "tests/fix.test.js"];
+  const report = `${evidence}/implementation-result.md`;
+  const before = run(project, ["status", "--json"]);
+  write(project, report, "RED only\n");
+  assert.match(run(project, record("already_fixed"), { expectFail: true }).stderr, /RED\/GREEN/);
+  write(project, report, "Cases covered.\n");
+  testPolicyFixtures.writeGreenEvidence(project, evidence, testPolicy.gitTree(project, commit));
+  const missingRed = fs.readFileSync(path.join(project, report), "utf8");
+  assert.match(run(project, record("fixed"), { expectFail: true }).stderr, /RED\/GREEN/);
+  write(project, report, missingRed.replace("Cases covered.", "")
+    .replace('"full_suite":', '"uncovered_semantics": "see red.log", "full_suite":'));
+  assert.match(run(project, record("fixed"), { expectFail: true }).stderr, /RED\/GREEN/);
+  assert.equal(run(project, ["status", "--json"]), before);
+  write(project, report, "RED and GREEN checks\n");
+  run(project, record("fixed"));
+  run(project, ["validate"]);
+  write(project, report, missingRed);
+  assert.match(run(project, ["validate"], { expectFail: true }).stderr, /RED\/GREEN/);
+});
+
+test("record-implementation and validate accept full SHA-256 Git commit IDs", () => {
+  const project = makeProject(["--object-format=sha256"]);
+  const id = "R1-F001-FUNC";
+  init(project);
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_func" });
+  run(project, ["advance", "--to", "repair"]);
+  write(project, evidence + "/implementation-result.md", "RED then GREEN\n");
+  write(project, "src/fix.js", "module.exports = 1;\n");
+  write(project, "tests/fix.test.js", "// R1-F001-FUNC\n");
+  testPolicyFixtures.git(project, ["add", "src/fix.js", "tests/fix.test.js"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "fix(review): R1-F001-FUNC"]);
+  const commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  assert.equal(commit.length, 64);
+  run(project, ["record-implementation", "--id", id, "--status", "fixed", "--commit", commit, "--test", "tests/fix.test.js"]);
+  assert.equal(JSON.parse(run(project, ["status", "--json"])).findings[0].commit, commit);
+  run(project, ["validate"]);
 });
 
 test("already_fixed requires a tracked test file", () => {
@@ -2714,6 +2746,7 @@ test("diff.ignoreSubmodules=all cannot hide a submodule fix from record-implemen
   stageUpdate();
   write(project, "tests/fix.test.js", "// R1-F001-FUNC\n");
   git("add", "tests/fix.test.js");
+  write(project, evidence + "/implementation-result.md", "RED before the dependency update, GREEN after.\n");
   testPolicyFixtures.writeGreenEvidence(project, evidence, git("write-tree"));
   run(project, ["guard-commit", "--finding", id, "--test", "tests/fix.test.js"]);
   git("commit", "-qm", "update dependency and add regression test");
@@ -3166,6 +3199,87 @@ test("re-entered final audit requires its own recorded result", () => {
   assert.equal(initialState.current_phase, "final_audit");
 });
 
+for (const scope of ["round", "all"]) {
+  test(`blocked adjacent lifecycle (${scope}) preserves evidence and only permits incomplete`, () => {
+    const project = makeProject();
+    try {
+      const cli = (...args) => run(project, args);
+      const state = () => JSON.parse(cli("status", "--json")).state;
+      const id = "R1-F001-FUNC";
+      const formal = "tests/trim.test.js";
+      const normal = "tests/review/verifications/r1_f001_func_adjacent_normal.test.js";
+      const file = "tests/review/verifications/r1_f001_func_adjacent_edge.test.js";
+      const source = "require('node:test')('edge', () => require('node:assert/strict').equal(''.trim(), ''));\n";
+      write(project, formal, "require('node:test')('normal', () => require('node:assert/strict').equal(' x '.trim(), 'x'));\n");
+      testPolicyFixtures.git(project, ["add", formal]);
+      testPolicyFixtures.git(project, ["commit", "-qm", "Existing trim regression"]);
+      init(project);
+      if (scope === "round") {
+        const baseline = path.join(project, ".review-evidence/baseline.md");
+        fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8").replace("Tiering mode: default", "Tiering mode: progressive"));
+      }
+      const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_func" });
+      cli("advance", "--to", "repair");
+      write(project, evidence + "/implementation-result.md", "RED and GREEN checks\n");
+      cli("record-implementation", "--id", id, "--status", "already_fixed", "--test", formal);
+      cli("advance", "--to", "verification");
+      write(project, evidence + "/verification-result.md", "**Final Verdict**: pass\n");
+      write(project, normal, fs.readFileSync(path.join(project, formal)));
+      write(project, file, source);
+      cli("record-verification", "--id", id, "--status", "pass", "--adjacent-test", file, "--adjacent-test", normal);
+      cli("advance", "--to", "round_decision");
+      assertCommandFails(project, ["advance", "--to", "report"]);
+      const blocked = ["record-adjacent-batch", "--status", "blocked"];
+      assertCommandFails(project, blocked);
+      cli(...blocked, "--reason", "Round runner unavailable (```log and ~~~json)");
+      assert.equal(state().rounds[0].adjacent_batch.log, undefined);
+      if (scope === "all") {
+        const { command } = JSON.parse(cli("adjacent-plan", "--scope", "round"));
+        const log = ".review-evidence/round-1/ran.log";
+        cli("run-logged", "--command", command, "--log", log);
+        cli("record-adjacent-batch", "--status", "pass", "--command", command, "--exit-status", "0",
+          "--tree-hash", testPolicy.gitTree(project, "HEAD"), "--tested-commit", testPolicyFixtures.git(project, ["rev-parse", "HEAD"]),
+          "--log", log, "--test-count", "2", "--failed-count", "0");
+        assert.match(fs.readFileSync(path.join(project, ".review-evidence/round-1/adjacent-batch-attempt-1.md"), "utf8"), /Round runner unavailable/);
+        const original = fs.readFileSync(path.join(project, log));
+        write(project, log, "altered\n");
+        assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /日志哈希/);
+        write(project, log, original);
+        cli("promote-adjacent-test", "--test", normal, "--finding", id, "--formal-test", formal, "--reason", "Identical normal case");
+        // Bypass the helper's auto-batching so the successful retry stays in place.
+        execFileSync(process.execPath, [CLI, "advance", "--to", "review"], { cwd: project });
+        addRoundHandoffs(project, 2);
+        cli("advance", "--to", "adjudication");
+        cli("advance", "--to", "round_decision");
+        cli("record-final-adjacent-batch", "--attempt", "1", "--status", "blocked", "--reason", "Aggregate runner unavailable");
+        assert.deepStrictEqual(state().final_audit.preflight_batches[0].test_paths, [file]);
+      }
+      const reason = scope === "round" ? /Round runner unavailable/ : /Aggregate runner unavailable/;
+      assert.match(state().next_action, /advance --to report.*incomplete/);
+      for (const target of ["review", "final_audit"]) {
+        assert.match(String(run(project, ["advance", "--to", target], { expectFail: true }).stderr), /blocked/);
+      }
+      write(project, file, "// modified\n");
+      assert.match(String(run(project, ["advance", "--to", "report"], { expectFail: true }).stderr), /hash/);
+      write(project, file, source);
+      assert.match(cli("advance", "--to", "report"), /finalize --status incomplete/);
+      assert.equal(state().final_audit_attempt, 0);
+      cli("validate");
+      for (const status of ["converged", "converged_with_manual_merge"]) {
+        assert.match(String(run(project, ["finalize", "--status", status], { expectFail: true }).stderr), reason);
+      }
+      assert.match(cli("finalize", "--status", "incomplete"), reason);
+      assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), reason);
+      fs.unlinkSync(path.join(project, file));
+      fs.unlinkSync(path.join(project, normal));
+      fs.appendFileSync(path.join(project, formal), "// Changed after cleanup\n");
+      cli("validate");
+    } finally {
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+}
+
 test("audit reentry with an inconclusive adjacent batch can only report incomplete", () => {
   const project = makeProject();
   init(project, 2);
@@ -3295,6 +3409,10 @@ for (const gate of ["blocked full", "failed full", "blocked adjacent", "failed a
     }
     if (gate.startsWith("failed")) {
       assertCommandFails(project, ["advance", "--to", "report"]);
+      if (gate === "failed adjacent") {
+        assert.match(String(run(project, ["record-adjacent-batch", "--status", "blocked", "--reason", "Runner unavailable"],
+          { expectFail: true }).stderr), /adjudication/);
+      }
       cli("advance", "--to", "adjudication");
       cli("new-inbox", "--round", "2", "--role", "FUNC", "--temp-id", "FUNC-003");
       addCandidate(project, 2, "FUNC-003");

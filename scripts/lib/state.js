@@ -45,7 +45,7 @@ const VERIFICATIONS = [
   "inconclusive",
   "blocked_by_user_changes",
 ];
-const ADJACENT_STATUSES = ["not_required", "pending", "pass", "fail", "inconclusive"];
+const ADJACENT_STATUSES = ["not_required", "pending", "pass", "fail", "inconclusive", "blocked"];
 const SEVERITIES = ["P0", "P1", "P2", "P3"];
 const CHANGE_ORIGINS = ["regression", "pre-existing", "undetermined"];
 const NEEDS_CLARITY = ["clear_claim_lacking_env", "unclear_claim"];
@@ -338,6 +338,11 @@ function validateState(state, config) {
       if (!batch || !Number.isInteger(batch.attempt) || batch.attempt < 1 || batch.attempt > 3 || attempts.has(batch.attempt)) {
         errors.push("final_audit.preflight_batches 的 attempt 必须唯一且为 1..3");
       } else attempts.add(batch.attempt);
+    }
+    const stopped = state.final_audit.blocked_attempt;
+    if (stopped != null && (state.current_phase !== "report" || stopped !== state.final_audit_attempt + 1 ||
+        !state.final_audit.preflight_batches.some(batch => batch?.attempt === stopped && batch.status === "blocked"))) {
+      errors.push("final_audit.blocked_attempt 必须对应收尾时下一次终审的 blocked 聚合批测");
     }
   }
   if (state.active_finding !== null && !FINDING_ID.test(String(state.active_finding))) {
@@ -699,12 +704,17 @@ function convergenceReasons(state, config, data, target, options = {}) {
   }
 
   // Re-adjudication can clear a finding's tests without retiring its round gate.
-  const batchStatuses = new Map((state.adjacent_registry || []).map(entry => [entry.round, "pending"]));
+  const batches = new Map((state.adjacent_registry || []).map(entry => [entry.round, { status: "pending" }]));
   for (const { round, adjacent_batch } of state.rounds || []) {
-    if (adjacent_batch) batchStatuses.set(round, adjacent_batch.status);
+    if (adjacent_batch) batches.set(round, adjacent_batch);
   }
-  for (const [round, status] of batchStatuses) {
-    if (status !== "pass") reasons.push(`round ${round} 相邻测试批量验证尚未通过（${status}）`);
+  for (const [round, { status, reason }] of batches) {
+    if (status !== "pass") reasons.push(`round ${round} 相邻测试批量验证尚未通过（${status}）${reason ? "：" + reason : ""}`);
+  }
+  const stopped = state.final_audit?.blocked_attempt;
+  if (stopped != null) {
+    const batch = state.final_audit.preflight_batches.find(item => item.attempt === stopped);
+    reasons.push(`终审 attempt ${stopped} 前全历史相邻测试批测未执行（blocked）：${batch?.reason || "缺少阻塞原因"}`);
   }
 
   const cov = coverage(data);
