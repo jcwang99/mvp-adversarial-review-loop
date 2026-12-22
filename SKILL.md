@@ -1,5 +1,6 @@
 ---
 name: mvp-adversarial-review-loop
+license: LicenseRef-MITNC-1.0
 description: 当用户要求对已完成的 MVP 进行评审、查找并修复问题（覆盖产品、功能、安全、可靠性、API、性能、可访问性、运维等领域），或要求对抗式/多轮评审、反例验证、有证据且可审计的修复时使用。
 ---
 
