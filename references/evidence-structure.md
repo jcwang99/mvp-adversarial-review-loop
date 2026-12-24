@@ -31,7 +31,7 @@
     │   ├── security/
     │   │   └── SEC-001/
     │   │       ├── meta.json                # reviewctl new-inbox 创建
-    │   │       ├── handoff.json             # 代理写出的结构化交接
+    │   │       ├── handoff.json             # reviewctl 预建骨架，代理补全结构化交接
     │   │       ├── counterexample.md
     │   │       └── output.log              # 完整命令输出
     │   ├── functionality/
@@ -116,7 +116,7 @@ tests/                                      # 项目测试目录
 | 类名可唯一定位测试，支持逐项指定 | `./gradlew test {test_stems}` | `--tests` |
 | 同包编译、需全限定名、复合过滤或混合仓库 | `node tools/run-adjacent.js {test_paths}` 等项目入口 | 留空 |
 
-以上都要按项目核实。例如 Cargo 需要实际注册目标，Gradle 需能定位对应类。对需要与源码同包的 Go 测试等，在隔离环境内按路径映射、编译和运行。项目入口须覆盖且只执行传入清单，漏项、歧义、零用例或任一失败都返回非零。使用已有脚本或隔离的临时入口，避免给日常配置遗留临时引用。没有可靠选择方式时记录阻塞或按验证阶段说明无法生成相邻用例的理由。
+以上都要按项目核实。例如 Cargo 需要实际注册目标，Gradle 需能定位对应类。对于放在 `verifications/` 的 Rust 测试，`cargo test --test` 不会自动发现这些目标；在隔离 harness 的 Cargo manifest 中按本次 `adjacent-plan` 清单注册目标，或使用项目 adapter 生成临时 manifest，再按 `run-adjacent` 逐组执行。harness manifest 和 lockfile 放在 `.review-evidence/harness/`，不要放进仅容纳测试文件的 `<root>/`。对需要与源码同包的 Go 测试等，在隔离环境内按路径映射、编译和运行。项目入口须覆盖且只执行传入清单，漏项、歧义、零用例或任一失败都返回非零。使用已有脚本或隔离的临时入口，避免给日常配置遗留临时引用。没有可靠选择方式时记录阻塞或按验证阶段说明无法生成相邻用例的理由。
 
 ### 混合仓库
 
@@ -129,7 +129,7 @@ tests/                                      # 项目测试目录
 - Adjacent test command .java: node .review-evidence/run-jvm.js {test_paths}
 ~~~
 
-按大小写精确匹配最长后缀。无后缀的命令可作默认值，选项只对相同后缀生效。未匹配的文件、重复配置和同组重名选择器会报错。CLI 先按相同命令和选项合并，按排序后首个文件的出现顺序输出 `groups`。为兼容 Windows 默认命令行，各平台按 7,600 字符上限顺序拆组。拆分前检查同一命令下的全部选择器，避免重复选取。旧单命令记录仍按原方式复核。仅一组时也输出顶层 `command`，空计划与多组的顶层 `command` 均为 `null`，是否跳过取决于 `test_paths` 是否为空。运行和登记见[阶段手册 §5.3](phase-playbooks.md#53-相邻批测与终审前聚合)。
+按大小写精确匹配最长后缀。无后缀的命令可作默认值，选项只对相同后缀生效。未匹配的文件、重复配置和同组重名选择器会报错。CLI 先按相同命令和选项合并，按排序后首个文件的出现顺序输出 `groups`。为兼容 Windows 默认命令行，各平台按 7,600 字符上限顺序拆组。拆分前检查同一命令下的全部选择器，避免重复选取。仅一组时也输出顶层 `command`，空计划与多组的顶层 `command` 均为 `null`，是否跳过取决于 `test_paths` 是否为空。历史单命令记录仍可复核，新登记的已执行批测必须使用 `run-adjacent` 回执和 `runs.json`。运行和登记见[阶段手册 §5.3](phase-playbooks.md#53-相邻批测与终审前聚合)。
 
 恢复旧运行时保留原 baseline 和历史日志的副本，核实新增后缀不会改变已通过批次的命令。补充缺少的路由后先运行 `validate`。如果本轮已用 `record-round-regression --reuse` 复用 full，修改 baseline 会使本轮复用失效。按[阶段手册 §5.2](phase-playbooks.md#52-决策)在当前 HEAD 实跑并重新登记 full，无需为此重跑历史轮次。再核对 round 和 all 清单，用新目录重跑受影响的批测。不要移除 registry 条目或改写旧报告。
 
@@ -208,7 +208,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 `authorization_receipts` 按例外操作名记录登记时适用的授权日志位置、摘要和时间。后续撤销阻止新操作；已有合法记录仍可审计。该字段由命令生成，不手工填写。
 
-本轮的 `rounds[].adjacent_batch` 与终审前的 `final_audit.preflight_batches` 分别对应各自的 `adjacent-batch.md`。共同字段为 `status`、`tested_commit`、`tree_hash`、`test_paths`、`test_hashes` 和 `reason`。终审前额外记录 `round` 和 `attempt`。实跑批次含 `failures`，每组在 `runs[]` 记录路径、命令、退出码、计数、日志和哈希。`batch_id` 与日志头的 `ADJACENT_BATCH` 和清单 ID 一致。`runs.json` 内的 `gate_revision` 对应本轮最近一次未通过门禁后的版本。检测到中断时 `interruption` 记录原因，`runs[]` 只保留有退出码的组。此类清单仅用于登记已知失败。兼容原有单命令登记的顶层字段。未执行的 `blocked` 只记范围和原因，不填虚构结果。终审前阻塞转报告时 `final_audit.blocked_attempt` 指向未启动的编号。重跑归档旧报告并保留原日志。
+本轮的 `rounds[].adjacent_batch` 与终审前的 `final_audit.preflight_batches` 分别对应各自的 `adjacent-batch.md`。共同字段为 `status`、`tested_commit`、`tree_hash`、`test_paths`、`test_hashes` 和 `reason`。终审前额外记录 `round` 和 `attempt`。新实跑批次含 `failures`，每组在 `runs[]` 记录路径、命令、退出码、计数、日志和哈希。`batch_id` 与日志头的 `ADJACENT_BATCH` 和清单 ID 一致。`runs.json` 内的 `gate_revision` 对应本轮最近一次未通过门禁后的版本。检测到中断时 `interruption` 记录原因，`runs[]` 只保留有退出码的组。此类清单仅用于登记已知失败。历史单命令记录保留顶层运行字段供校验器复核。未执行的 `blocked` 或 `inconclusive` 只记范围和原因，不填虚构结果。终审前阻塞转报告时 `final_audit.blocked_attempt` 指向未启动的编号。重跑归档旧报告并保留原日志。
 
 恢复、派生字段重算及视图重绘见技能目录的 `AGENTS.md`。
 
@@ -239,7 +239,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 - Existing user changes:
 
 ## Test Scope / Regression Policy
-- Tiering mode: [default | full-everywhere | progressive]
+- Tiering mode: [batched | progressive | default | full-everywhere]
 - Full-suite duration: [实测耗时]
 - Baseline full result: [pass | fail；fail 时必须停止并报告 blocked]
 - Baseline full log: [日志路径]
@@ -247,7 +247,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 - Full suite composition: [unit / integration / E2E / doctest / feature matrix]
 - Additional build/security checks and environment limits: none
 - Feature matrix: [default | all-features | 逐项列表]
-- Focused test command: [反例/单模块]
+- Focused test command: [batched 必填并以唯一 {test_paths} 或 {test_stems} 结尾；其他模式按需填写]
 - Impacted test command: [改动目标及其传递反向依赖]
 - Fast test command: [progressive 模式必填；其余模式可填 not_applicable]
 - Fast test profile: [none | reduced-data | accelerated-time | virtual-clock | tmpfs | mixed；progressive 必填]
@@ -269,7 +269,7 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 - Adjacent test command: [按清单执行，如 node --test {test_paths}]
 - Adjacent selector flag:
 - High-risk paths: [构建/依赖清单、公共 API、认证、数据迁移、并发、feature flag 等]
-- Verification default: [impacted；P0/P1/高风险/full-everywhere 重新运行 full]
+- Verification default: [batched 普通 P2/P3 重放反例、编写相邻测试并登记 batch_pending；progressive 普通 P2/P3 优先 focused；无法可靠按正式测试路径选择时 impacted；P0/P1/高风险/full-everywhere 重新运行 full]
 - Notes: [小项目可直接全量，不必分级]
 
 ## Build Cache / Compile Prewarm
@@ -298,6 +298,8 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 `progressive` 的 fast command 必须与 full command 不同，并声明 `Fast test profile`。该命令只供普通风险 P2/P3 finding 的逐项 GREEN 使用；P0/P1、高风险与 `already_fixed` 不适用。fast 可以缩放时间或数据量，但不能删除关键断言、修改生产默认值或把缩短命令作为 full 证据。缩放时必须记录 `retained_contracts` 与 `uncovered_semantics`：优先使用虚拟时钟验证定时逻辑；加速真实时间不能证明未受调度竞争影响；tmpfs 只能代表文件 API 行为，不能证明真实磁盘的持久性、崩溃或介质故障语义。轮末 full 仍使用 Full test command，不得排除慢速 I/O/稳定性测试。
 
+`batched` 用于能按已登记正式测试路径可靠选择回归测试的项目。普通风险 P2/P3 每个修复提交前各运行一次 focused，保留逐项 TDD GREEN 证据。独立验证逐项重放修复后的反例并编写至少两个相邻测试，然后登记 `batch_pending`，不再重复运行 focused 或 full。新登记的 focused GREEN 与反例重放日志必须由 `run-logged` 产生完整回执，只有手写 `COMMAND` 和 `EXIT_CODE` 不算实跑证据。一个 finding 登记多个正式测试路径时，`focused_suite` 使用 `path_runs`，每个元素只运行一个路径，并独立记录精确命令、日志、提交/tree、运行位置、工作区状态和计数。各路径必须恰好出现一次，每条至少通过一个测试且零失败；每条日志都须含匹配命令的 `run-logged` 回执。单路径 GREEN 可继续使用扁平结构。旧历史聚合证据保持兼容，但新证据不能用聚合计数代替逐路径执行回执。升级为 `pass` 时，新 receipt 固定实现报告和验证报告哈希，并继续要求两类日志带回执。已有旧 receipt 保持历史格式兼容。所有普通修复完成后，主代理在最终 HEAD 聚合运行一次相邻测试和一次完整 full。只有两项都通过，且绑定同一提交和 tree，finding 才会升级为 `pass`。若无法通过路径准确选择本 finding 的正式测试，不得采用 batched。P0/P1、高风险、主代理复现或验证、manual 和 `already_fixed` 每项仍须 GREEN 与验证各自 full。终审仍由审计代理独立运行 full。
+
 代码质量命令独立于测试范围分级，所有 tier 的每个修复提交都必须运行。执行仓库已有的 formatter、linter、type checker 或等价静态检查。质量检查不能因为 progressive 使用 fast 而跳过，也不能用只检查单个文件的命令替代 baseline 声明的范围，除非 baseline 明确记录了该范围。没有适用工具时才使用 `not_applicable: 原因`。此时 `quality_checks` 填 `status: not_applicable`、原命令和 `reason`，省略 `exit_status` 或填 `null`。
 
 ## Machine-validated test evidence
@@ -306,7 +308,50 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 ### implementation-result.md
 
-在 `guard-commit` 前将标题和紧随其后的 JSON 代码块一起写入实现报告。默认模式填写 `full_suite`；progressive 普通风险 P2/P3 填写 `fast_suite` 和 `risk_assessment: normal`，P0/P1 或 high 必须填写 `full_suite`。测试计数差异按 baseline 填写；新增/删除测试造成 total 变化时填写 expected_test_count_delta_reason，skip 数变化时填写 expected_skipped_count_delta_reason。
+在 `guard-commit` 前将标题和紧随其后的 JSON 代码块一起写入实现报告。默认模式填写 `full_suite`；progressive 普通风险 P2/P3 填写 `fast_suite` 和 `risk_assessment: normal`；batched 普通风险 P2/P3 填写 `focused_suite`、精确的 `test_paths` 和 `risk_assessment: normal`。P0/P1、高风险、主代理复现和 manual finding 必须填写 `full_suite`。测试计数差异按 baseline 填写；新增/删除测试造成 total 变化时填写 expected_test_count_delta_reason，skip 数变化时填写 expected_skipped_count_delta_reason。
+
+batched finding 有多个 `test_paths` 时，`focused_suite` 的聚合对象只填 `status`、`test_paths` 和 `path_runs`。`path_runs` 数组中每项使用单路径 focused 结构，`test_paths` 恰好有一个元素，并记录该路径的命令、退出码、日志、tree、运行位置、clean 状态和测试计数。数组必须与 finding 的正式测试路径一一对应，不得重复或遗漏。每条命令按 baseline Focused test command 单独展开，日志由 `run-logged` 生成且至少有一个通过的测试。单路径保持现有扁平结构。旧历史报告继续按旧格式验证。
+
+~~~~markdown
+```json
+{
+  "focused_suite": {
+    "status": "pass",
+    "test_paths": ["tests/auth.test.js", "tests/session.test.js"],
+    "path_runs": [
+      {
+        "status": "pass",
+        "command": "node --test \"tests/auth.test.js\"",
+        "exit_status": 0,
+        "test_paths": ["tests/auth.test.js"],
+        "tested_commit": "0123456789abcdef0123456789abcdef01234567",
+        "tree_hash_before": "0123456789abcdef0123456789abcdef01234567",
+        "tree_hash_after": "0123456789abcdef0123456789abcdef01234567",
+        "run_location": "main-workspace",
+        "workspace_clean_before": true,
+        "workspace_clean_after": true,
+        "test_counts": {"total": 8, "passed": 8, "failed": 0, "skipped": 0},
+        "log": ".review-evidence/round-1/R1-F001-SEC/green-auth.log"
+      },
+      {
+        "status": "pass",
+        "command": "node --test \"tests/session.test.js\"",
+        "exit_status": 0,
+        "test_paths": ["tests/session.test.js"],
+        "tested_commit": "0123456789abcdef0123456789abcdef01234567",
+        "tree_hash_before": "0123456789abcdef0123456789abcdef01234567",
+        "tree_hash_after": "0123456789abcdef0123456789abcdef01234567",
+        "run_location": "main-workspace",
+        "workspace_clean_before": true,
+        "workspace_clean_after": true,
+        "test_counts": {"total": 5, "passed": 5, "failed": 0, "skipped": 0},
+        "log": ".review-evidence/round-1/R1-F001-SEC/green-session.log"
+      }
+    ]
+  }
+}
+```
+~~~~
 
 ~~~~markdown
 ## Reviewctl GREEN Evidence
@@ -352,15 +397,15 @@ reviewctl run-logged --log ".review-evidence/baseline-full.log" --command "npm t
 
 progressive 的 `fast_suite` 使用与 `full_suite` 相同的基础证据字段（命令必须匹配 baseline Fast test command、状态、退出码、tree hash、运行位置、clean 状态、测试计数和日志），但快速测试计数不与 baseline full 总数比较。`fast_suite` 还必须记录与 baseline 一致的 `fast_profile`；缩放 profile 需填写 `scaling_notes`、`retained_contracts` 和 `uncovered_semantics`。报告还需记录 `risk_assessment` 为 `normal` 或 `high`；high 和 P0/P1 必须提供 full。
 
-### 轮末 progressive full gate
+### 轮末 full gate
 
-实跑轮末 full 并按“实跑日志”落盘。将 `full_suite` 对象写入本轮新的 JSON 文件（例如 `.review-evidence/round-1/full-suite.json`），用 `reviewctl record-round-regression --status pass|fail --evidence FILE` 登记。无法运行用 `--status inconclusive --reason TEXT`。保留每次尝试的原始文件。
+`progressive` 和 `batched` 每轮都要在最终 HEAD 有一次完整 full 证据。实跑 full 并按“实跑日志”落盘。将 `full_suite` 对象写入本轮新的 JSON 文件（例如 `.review-evidence/round-1/full-suite.json`），用 `reviewctl record-round-regression --status pass|fail --evidence FILE` 登记。无法运行用 `--status inconclusive --reason TEXT`。保留每次尝试的原始文件。
 
 JSON 顶层为 `full_suite`，字段沿用 GREEN full 并增加实测的完整提交 SHA `tested_commit`。同一结构也可在 baseline 实跑时写入 `.review-evidence/baseline-full.json`，使用 baseline 声明的日志路径，两个计数差值均为 0。`--reuse` 根据 `state.last_full_run` 读取原始 JSON 或验证报告，将来源记入本轮 `regression_gate.reused_from`。使用条件见 `phase-playbooks.md` §5.2。
 
 ### verification-result.md
 
-加入以下精确标题。对 impacted 回归填写完整 changed_paths、impacted_targets、impact_basis 和传递反向依赖闭包；full 回归也要提供 regression 与 full_test_suite 两个对象，两者的命令、日志、提交、tree 与测试计数须一致。fixed finding 在 default 模式必须有 `implementation_full_suite_status: pass`；progressive 普通风险 P2/P3 可为 `not_run`，但需 `implementation_fast_suite_status: pass`。高风险必须填写 risk_reason。
+加入以下精确标题。focused 回归填写 `test_paths`，且只能是 finding 已登记、在 tested_commit 中已跟踪的正式测试文件。对 impacted 回归填写完整 changed_paths、impacted_targets、impact_basis 和传递反向依赖闭包；full 回归也要提供 regression 与 full_test_suite 两个对象，两者的命令、日志、提交、tree 与测试计数须一致。fixed finding 在 default 模式必须有 `implementation_full_suite_status: pass`；progressive 或 batched 普通风险 P2/P3 可为 `not_run`，progressive 还需 `implementation_fast_suite_status: pass`，batched 需 `implementation_focused_suite_status: pass`。高风险必须填写 risk_reason。
 
 ~~~~markdown
 ## Reviewctl Verification Evidence
@@ -369,18 +414,15 @@ JSON 顶层为 `full_suite`，字段沿用 GREEN full 并增加实测的完整�
   "schema_version": 1,
   "verdict": "pass",
   "regression": {
-    "scope": "impacted",
+    "scope": "focused",
     "status": "pass",
-    "command": "npm run test:impacted",
+    "command": "npm test -- \"tests/auth.test.js\"",
     "exit_status": 0,
-    "log": ".review-evidence/round-1/R1-F001-SEC/output-impacted.log",
+    "log": ".review-evidence/round-1/R1-F001-SEC/output-focused.log",
     "tree_hash_before": "0123456789abcdef0123456789abcdef01234567",
     "tree_hash_after": "0123456789abcdef0123456789abcdef01234567",
     "tested_commit": "0123456789abcdef0123456789abcdef01234567",
-    "changed_paths": ["src/auth.js"],
-    "impacted_targets": ["tests/auth.test.js"],
-    "impact_basis": "direct import plus transitive reverse dependencies",
-    "dependency_closure": "transitive_reverse",
+    "test_paths": ["tests/auth.test.js"],
     "test_counts": {
       "total": 8,
       "passed": 8,
@@ -389,13 +431,50 @@ JSON 顶层为 `full_suite`，字段沿用 GREEN full 并增加实测的完整�
     }
   },
   "risk_assessment": "normal",
-  "implementation_full_suite_status": "pass",
-  "implementation_fast_suite_status": "not_run"
+  "implementation_full_suite_status": "not_run",
+  "implementation_fast_suite_status": "pass"
 }
 ```
 ~~~~
 
 当 scope 为 full 时，regression.command 必须是 baseline 的 full command；regression.log 必须等于 full_test_suite.log，且 JSON 中要附加 full_test_suite 对象。该对象复用 GREEN full 的字段，并增加 tested_commit（固定提交后的 HEAD SHA）。already_fixed 默认也运行 verification full。只有 severity 为 P2/P3、risk_assessment 为 normal、tiering mode 为 default 或 progressive，且修复 commit 是 baseline_head 祖先、baseline full 为 pass 时，才可省略 verification full 并填写 already_fixed_baseline_exception，其中 baseline_head_ancestor 和 baseline_full_pass 都为 true。
+
+普通 batched P2/P3 的 `batch_pending` 证据不包含 `regression` 或 `full_test_suite`，因为验证代理不逐项运行回归。主代理在登记时校验反例重放与实现阶段 focused GREEN。报告格式如下，路径和运行数据都要替换成真实结果：
+
+~~~~markdown
+## Reviewctl Verification Evidence
+```json
+{
+  "schema_version": 1,
+  "verdict": "batch_pending",
+  "risk_assessment": "normal",
+  "implementation_full_suite_status": "not_run",
+  "implementation_focused_suite_status": "pass",
+  "batch_pending": {
+    "round": 1,
+    "implementation_commit": "0123456789abcdef0123456789abcdef01234567",
+    "adjacent_tests": [
+      "tests/review/verifications/r1_f001_cache_adjacent_normal.test.rs",
+      "tests/review/verifications/r1_f001_cache_adjacent_boundary.test.rs"
+    ]
+  },
+  "counterexample_replay": {
+    "status": "pass",
+    "command": "cargo test --manifest-path .review-evidence/harness/Cargo.toml replay_cache",
+    "exit_status": 0,
+    "test_path": ".review-evidence/round-1/R1-F001-FUNC/reproduce.rs",
+    "test_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "tested_commit": "0123456789abcdef0123456789abcdef01234567",
+    "tree_hash_before": "89abcdef0123456789abcdef0123456789abcdef",
+    "tree_hash_after": "89abcdef0123456789abcdef0123456789abcdef",
+    "test_counts": {"total": 1, "passed": 1, "failed": 0, "skipped": 0},
+    "log": ".review-evidence/round-1/findings/R1-F001-FUNC/output-replay-after-fix.log"
+  }
+}
+```
+~~~~
+
+`batch_pending.round` 和 `implementation_commit` 必须匹配 finding 登记值。`counterexample_replay.test_path` 必须指向该 finding 目录中的 `reproduce.*`，并与 `replay-review.md` 的路径、命令、哈希一致。登记时 replay 的 tested_commit 必须是当前 HEAD，后续校验按该次保存的历史证据复核。轮末 full 和相邻批测必须同时在同一最终 HEAD/tree 通过，CLI 才会将状态提升为 pass。CLI 在登记 full、离开轮末门禁阶段和最终收敛时核对实际 index 与工作区，证据中的 clean 字段不能代替 Git 状态检查。
 
 
 先记录初始 git status，再创建审计文件。区分原有用户改动、评审证据文件和后续实现改动；任何提交都不得夹带基线中的用户改动。启动部署对项目级指令文件的改动属于本流程引入的临时改动，记录在 baseline.md 的 Recovery Guide Deployment 小节，不提交，结束时还原。
@@ -404,7 +483,7 @@ JSON 顶层为 `full_suite`，字段沿用 GREEN full 并增加实测的完整�
 
 由 `reviewctl` 从 `findings.json` 生成，禁止手改。索引包含 Finding ID、Role、Severity、Decision、Verification、Evidence 和 Commit。
 
-Decision 取 accepted、needs-evidence、rejected 或 deferred。验证结果单独取 pending、pass、fail、inconclusive 或 blocked_by_user_changes；只有 accepted 且 verification 为 pass 时，用户报告中才可称 verified（verified 是报告用词，不是 verification 枚举值）。verification 为 inconclusive 时仍是 accepted、未 verified，不是新的 decision 值。
+Decision 取 accepted、needs-evidence、rejected 或 deferred。验证结果单独取 pending、batch_pending、pass、fail、inconclusive 或 blocked_by_user_changes；只有 accepted 且 verification 为 pass 时，用户报告中才可称 verified（verified 是报告用词，不是 verification 枚举值）。`batch_pending` 表示单项复现和相邻用例已确认，等待轮末门禁。verification 为 inconclusive 时仍是 accepted、未 verified，不是新的 decision 值。
 
 裁决理由、命令、输出、挑战过程、补强过程和验证细节写在对应 finding 目录的记录中。
 

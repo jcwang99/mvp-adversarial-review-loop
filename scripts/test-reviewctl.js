@@ -12,16 +12,25 @@ const {
   isFormalTestFile,
   verdictMatches,
 } = require("./lib/validate");
-const { convergenceReasons } = require("./lib/state");
+const { convergenceReasons, auditReentryTarget } = require("./lib/state");
+const { generatedReportFingerprint } = require("./lib/render");
 
 const CLI = path.join(__dirname, "reviewctl.js");
 let passed = 0;
 let failed = 0;
+const temporaryProjects = [];
 const testPolicyFixtures = require('./test-policy-fixtures');
 const testPolicy = require("./lib/test-policy");
+let fixtureRunSequence = 0;
+
+function loggedTestOutput(command, exitCode = 0) {
+  const runId = String(++fixtureRunSequence).padStart(32, "0");
+  return `COMMAND=${command}\nREVIEWCTL_BEGIN=${runId}\nEXIT_CODE=${exitCode}\nREVIEWCTL_END=${runId}\n`;
+}
 
 function makeProject(initArgs = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reviewctl-"));
+  temporaryProjects.push(dir);
   execFileSync("git", ["init", "-q", ...initArgs], { cwd: dir });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
   execFileSync("git", ["config", "user.name", "Review Test"], { cwd: dir });
@@ -29,6 +38,63 @@ function makeProject(initArgs = []) {
   execFileSync("git", ["add", "README.md"], { cwd: dir });
   execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
   return dir;
+}
+
+function ensureAdjacentFixtureCases(project, paths) {
+  for (const relative of paths) {
+    const filename = path.join(project, relative);
+    let source = fs.readFileSync(filename, "utf8");
+    const marker = "__reviewctl_adjacent_receipt_fixture__";
+    if (source.includes(marker) || /\btest\s*\(|require\(["']node:test["']\)\s*\(/.test(source)) continue;
+    const testName = marker + " " + path.basename(relative);
+    const test = path.extname(relative).toLowerCase() === ".mjs"
+      ? `\nimport test from "node:test";\ntest(${JSON.stringify(testName)}, () => {});\n`
+      : `\nrequire("node:test")(${JSON.stringify(testName)}, () => {});\n`;
+    fs.appendFileSync(filename, test, "utf8");
+  }
+}
+
+function createAdjacentRun(project, scope = "round", attempt = null) {
+  const current = JSON.parse(execFileSync(process.execPath, [CLI, "status", "--json", "--project", project], {
+    cwd: project, encoding: "utf8",
+  })).state;
+  const paths = scope === "round"
+    ? JSON.parse(execFileSync(process.execPath, [CLI, "adjacent-plan", "--scope", "round", "--project", project], {
+      cwd: project, encoding: "utf8",
+    })).test_paths
+    : testPolicy.adjacentTestPaths(current, project);
+  if (!paths.length) throw new Error(`cannot record an empty ${scope} adjacent fixture`);
+  ensureAdjacentFixtureCases(project, paths);
+  const targetAttempt = scope === "all" ? (attempt ?? current.final_audit_attempt + 1) : null;
+  const out = `.review-evidence/round-${current.current_round}/${scope === "all"
+    ? `final-audit/attempt-${targetAttempt}/adjacent-run-${Date.now()}`
+    : `adjacent-run-${Date.now()}`}`;
+  const output = execFileSync(process.execPath, [CLI, "run-adjacent", "--scope", scope, "--out", out, "--project", project], {
+    cwd: project, encoding: "utf8",
+  });
+  const runsRelative = /(?:^|\r?\n)RUNS=(\.review-evidence\/[^\r\n]+)/.exec(output)?.[1];
+  if (!runsRelative) throw new Error(`run-adjacent did not return a runs.json path\n${output}`);
+  const manifest = JSON.parse(fs.readFileSync(path.join(project, runsRelative), "utf8"));
+  const counts = manifest.runs.map(run => {
+    const log = fs.readFileSync(path.join(project, run.log), "utf8");
+    const total = /^# tests (\d+)$/m.exec(log)?.[1];
+    const failedTests = /^# fail (\d+)$/m.exec(log)?.[1];
+    if (total === undefined || failedTests === undefined) {
+      throw new Error(`unable to read actual node --test counts from ${run.log}`);
+    }
+    return `${total}/${failedTests}`;
+  }).join(",");
+  return { runsRelative, manifest, counts, attempt: targetAttempt };
+}
+
+function recordAdjacentPass(project, scope = "round", attempt = null) {
+  const receipt = createAdjacentRun(project, scope, attempt);
+  const command = scope === "all" ? "record-final-adjacent-batch" : "record-adjacent-batch";
+  const args = [command];
+  if (scope === "all") args.push("--attempt", String(receipt.attempt));
+  args.push("--status", "pass", "--runs", receipt.runsRelative, "--counts", receipt.counts);
+  const recorded = run(project, args);
+  return { ...receipt, recorded };
 }
 
 function run(project, args, { expectFail = false } = {}) {
@@ -40,21 +106,10 @@ function run(project, args, { expectFail = false } = {}) {
         const findingsPath = path.join(project, ".review-evidence/findings.json");
         const findings = JSON.parse(fs.readFileSync(findingsPath, "utf8")).findings || [];
         const adjacent = findings.filter((finding) => finding.adjacent_round === state.current_round && finding.verification === "pass" && (finding.adjacent_tests || []).length > 0);
-        if (adjacent.length) {
-          const paths = [...new Set(adjacent.flatMap((finding) => finding.adjacent_tests))].sort();
-          const command = testPolicy.expandAdjacentCommand(testPolicy.parseBaselinePolicy(project).policy, paths);
-          const log = `.review-evidence/round-${state.current_round}/adjacent-auto-${Date.now()}.log`;
-          write(project, log, `COMMAND=${command}\nEXIT_CODE=0\n`);
-          const tree = testPolicyFixtures.git(project, ["rev-parse", "HEAD^{tree}"]);
-          const testedCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, encoding: "utf8" }).trim();
-          execFileSync(process.execPath, [CLI, "record-adjacent-batch", "--status", "pass", "--command", command, "--exit-status", "0", "--tree-hash", tree, "--tested-commit", testedCommit, "--log", log, "--test-count", String(paths.length), "--failed-count", "0", "--project", project], { cwd: project, stdio: "ignore" });
-        }
+        if (adjacent.length) recordAdjacentPass(project, "round");
         const allPaths = testPolicy.adjacentTestPaths(state, project);
         if (args[args.indexOf("--to") + 1] === "final_audit" && allPaths.length) {
-          const command = testPolicy.expandAdjacentCommand(testPolicy.parseBaselinePolicy(project).policy, allPaths);
-          const log = `.review-evidence/final-adjacent-${state.final_audit_attempt + 1}-${Date.now()}.log`;
-          write(project, log, `COMMAND=${command}\nEXIT_CODE=0\n`);
-          execFileSync(process.execPath, [CLI, "record-final-adjacent-batch", "--attempt", String(state.final_audit_attempt + 1), "--status", "pass", "--command", command, "--exit-status", "0", "--tree-hash", testPolicy.gitTree(project, "HEAD"), "--tested-commit", testPolicyFixtures.git(project, ["rev-parse", "HEAD"]), "--log", log, "--test-count", String(allPaths.length), "--failed-count", "0", "--project", project], { cwd: project, stdio: "ignore" });
+          recordAdjacentPass(project, "all", state.final_audit_attempt + 1);
         }
       }
     }
@@ -99,7 +154,14 @@ function run(project, args, { expectFail = false } = {}) {
     const commit = args[args.indexOf('--commit') + 1];
     const items = JSON.parse(fs.readFileSync(path.join(project, '.review-evidence/findings.json'), 'utf8')).findings;
     const finding = items.find((item) => item.id === id);
-    testPolicyFixtures.writeGreenEvidence(project, finding.evidence_dir, testPolicyFixtures.git(project, ['rev-parse', commit + '^{tree}']));
+    const baseline = testPolicy.parseBaselinePolicy(project);
+    const implementationPath = path.join(project, finding.evidence_dir, 'implementation-result.md');
+    const existing = fs.existsSync(implementationPath)
+      ? testPolicy.parseJsonSection(fs.readFileSync(implementationPath, 'utf8'), 'Reviewctl GREEN Evidence', 'fixture').value
+      : null;
+    if (!(baseline.policy?.tieringMode === 'batched' && existing?.focused_suite)) {
+      testPolicyFixtures.writeGreenEvidence(project, finding.evidence_dir, testPolicyFixtures.git(project, ['rev-parse', commit + '^{tree}']));
+    }
   }
   if (!expectFail && args[0] === 'record-verification' && args.includes('pass')) {
     const id = String(args[args.indexOf('--id') + 1]).toUpperCase();
@@ -303,8 +365,17 @@ function setupTwoCleanRounds(project) {
 
 function test(name, fn) {
   if (process.env.REVIEWCTL_TEST_FILTER && !name.includes(process.env.REVIEWCTL_TEST_FILTER)) return;
+  const temporaryStart = temporaryProjects.length;
   try {
     fn();
+    for (const dir of temporaryProjects.slice(temporaryStart).reverse()) {
+      const resolved = path.resolve(dir);
+      if (path.dirname(resolved) !== path.resolve(os.tmpdir()) || !/^reviewctl-/.test(path.basename(resolved))) {
+        throw new Error(`refusing to clean unexpected test fixture path: ${resolved}`);
+      }
+      fs.rmSync(resolved, { recursive: true, force: true });
+    }
+    temporaryProjects.length = temporaryStart;
     passed += 1;
     console.log(`PASS ${name}`);
   } catch (error) {
@@ -508,6 +579,18 @@ test("FUNC-001 completed rounds are rechecked by validate and finalize", () => {
   fs.writeFileSync(log, original);
   run(project, ["advance", "--to", "report"]);
   run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"]);
+  const finalReportPath = path.join(project, ".review-evidence/final-report.md");
+  const finalReport = fs.readFileSync(finalReportPath);
+  const finalized = JSON.parse(run(project, ["status", "--json"])).state;
+  assert.equal(finalized.final_report_sha256, generatedReportFingerprint(finalReport.toString("utf8")));
+  fs.appendFileSync(finalReportPath, "\nUSER NARRATIVE\n");
+  run(project, ["validate"]);
+  const narrativeReport = fs.readFileSync(finalReportPath, "utf8");
+  write(project, ".review-evidence/final-report.md", narrativeReport.replace("- Status: CONVERGED", "- Status: INCOMPLETE"));
+  assert.match(String(run(project, ["validate"], { expectFail: true }).stderr), /生成区 SHA-256/);
+  fs.writeFileSync(finalReportPath, narrativeReport);
+  run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"]);
+  assert.match(fs.readFileSync(finalReportPath, "utf8"), /USER NARRATIVE/);
   addCandidate(project, 1, "FUNC-099");
   for (const args of [["validate"], ["finalize", "--status", "converged", "--ack-empty-coverage"]]) {
     const failure = run(project, args, { expectFail: true });
@@ -868,6 +951,7 @@ test("init requires a Git worktree root with a committed baseline", () => {
   const nested = path.join(project, "nested");
   fs.mkdirSync(nested);
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), "reviewctl-unborn-"));
+  temporaryProjects.push(empty);
   execFileSync("git", ["init", "-q"], { cwd: empty });
   for (const dir of [nested, empty]) {
     run(dir, ["init", "--max-rounds", "2", "--user-confirmed"], { expectFail: true });
@@ -903,6 +987,10 @@ test("new-inbox creates the canonical path and rejects bad ids", () => {
       )
     )
   );
+  const scaffold = JSON.parse(fs.readFileSync(path.join(project,
+    ".review-evidence/round-1/inbox/security/SEC-001/handoff.json"), "utf8"));
+  assert.equal(scaffold.review_status, "pending");
+  assert.deepEqual(scaffold.findings, []);
   run(
     project,
     ["new-inbox", "--round", "1", "--role", "SEC", "--temp-id", "BAD-001"],
@@ -1215,12 +1303,7 @@ test("re-adjudication retires an adjacent promotion until explicitly promoted ag
   };
   write(project, adjacent, fs.readFileSync(path.join(project, formal)));
   verify("--adjacent-test", adjacent);
-  const { command } = JSON.parse(run(project, ["adjacent-plan", "--scope", "round"]));
-  const log = ".review-evidence/round-1/adjacent.log";
-  run(project, ["run-logged", "--command", command, "--log", log]);
-  run(project, ["record-adjacent-batch", "--status", "pass", "--command", command, "--exit-status", "0",
-    "--tree-hash", git("rev-parse", "HEAD^{tree}"), "--tested-commit", git("rev-parse", "HEAD"),
-    "--log", log, "--test-count", "1", "--failed-count", "0"]);
+  recordAdjacentPass(project, "round");
   run(project, promote);
   const [original] = promotions();
   assert.deepEqual(plan(), []);
@@ -1247,7 +1330,7 @@ test("re-adjudication retires an adjacent promotion until explicitly promoted ag
   run(project, ["record-audit", "--attempt", "1", "--status", "failed", "--new-issues", "0", "--auditor", "audit"]);
   run(project, ["advance", "--to", "report"]);
   run(project, ["finalize", "--status", "converged"], { expectFail: true });
-  run(project, ["finalize", "--status", "incomplete"]);
+  run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]);
 });
 
 test("full happy path reaches converged", () => {
@@ -1722,7 +1805,7 @@ test("clean-rounds shortens a quiet tail but requires two rounds and valid confi
   assert.match(result, /advance --to report/);
   run(project, ["advance", "--to", "report"]);
   write(project, ".review-evidence/screening-log.md", "- Awareness: r2 documentation tip\n");
-  run(project, ["finalize", "--status", "incomplete"]);
+  run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]);
   assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), /## Awareness\s+- Awareness: r2 documentation tip/);
   const { config } = JSON.parse(run(project, ["status", "--json"]));
   writeJson(project, ".review-evidence/review-config.json", { ...config, clean_rounds: 2, max_rounds: 4 });
@@ -1814,7 +1897,17 @@ test("progressive mode requires a current-HEAD full regression gate before leavi
     test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 },
     expected_test_count_delta: 0, expected_skipped_count_delta: 0, log,
   } }));
+  const readmePath = path.join(project, "README.md");
+  const originalReadme = fs.readFileSync(readmePath, "utf8");
+  write(project, "README.md", originalReadme + "dirty during gate registration\n");
+  const dirtyGate = run(project, ["record-round-regression", "--status", "pass", "--evidence", ".review-evidence/round-1/full-suite.json"], { expectFail: true });
+  assert.match(String(dirtyGate.stderr), /工作树有未提交改动/);
+  fs.writeFileSync(readmePath, originalReadme);
   run(project, ["record-round-regression", "--status", "pass", "--evidence", ".review-evidence/round-1/full-suite.json"]);
+  write(project, "README.md", originalReadme + "dirty after gate registration\n");
+  const dirtyAdvance = run(project, ["advance", "--to", "review"], { expectFail: true });
+  assert.match(String(dirtyAdvance.stderr), /工作树出现未提交改动/);
+  fs.writeFileSync(readmePath, originalReadme);
   run(project, ["advance", "--to", "review"]);
   const state = JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8"));
   assert.equal(state.current_phase, "review");
@@ -1985,6 +2078,12 @@ for (const issues of [0, 1]) test(`two unchanged progressive rounds reach a repo
     fs.unlinkSync(full);
     fs.writeFileSync(full, original);
   }
+  const auditReadmePath = path.join(project, "README.md");
+  const auditReadme = fs.readFileSync(auditReadmePath, "utf8");
+  write(project, "README.md", auditReadme + "dirty during audit registration\n");
+  const dirtyRecordAudit = run(project, recordAudit, { expectFail: true });
+  assert.match(String(dirtyRecordAudit.stderr), /工作树有未提交改动/);
+  fs.writeFileSync(auditReadmePath, auditReadme);
   run(project, recordAudit);
   if (issues) {
     run(project, ["advance", "--to", "adjudication"]);
@@ -2001,7 +2100,16 @@ for (const issues of [0, 1]) test(`two unchanged progressive rounds reach a repo
       "--change-origin", "pre-existing", "--source", "final-audit", "--audit-attempt", "1"], { cwd: project });
     run(project, ["advance", "--to", "round_decision"]);
   }
+  write(project, "README.md", auditReadme + "dirty after audit registration\n");
   run(project, ["advance", "--to", "report"]);
+  const dirtyFinalize = run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"], { expectFail: true });
+  assert.match(String(dirtyFinalize.stderr), /工作树或 index 有未提交改动/);
+  if (issues) {
+    run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]);
+    assert.equal(JSON.parse(run(project, ["status", "--json"])).state.overall_status, "incomplete");
+    return;
+  }
+  fs.writeFileSync(auditReadmePath, auditReadme);
   run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"]);
   assert.equal(fs.readFileSync(path.join(project, counter), "utf8"), "run\nrun\n");
   write(project, "src.js", "module.exports = 2;\n");
@@ -2040,6 +2148,461 @@ test("progressive GREEN accepts fast evidence only for normal-risk P2/P3 finding
   assert.deepEqual(normal.errors, []);
   const critical = testPolicy.parseImplementationEvidence(project, filename, tree, { finding: { severity: "P1" } });
   assert.match(critical.errors.join("; "), /P0\/P1/);
+});
+
+test("batched mode requires one current-HEAD full gate at round decision", () => {
+  const project = makeProject();
+  init(project, 2);
+  const baseline = path.join(project, ".review-evidence/baseline.md");
+  fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8")
+    .replace("Tiering mode: default", "Tiering mode: batched")
+    .replace("Focused test command: node --test", "Focused test command: node --test {test_paths}"));
+  run(project, ["advance", "--to", "review"]);
+  addRoundHandoffs(project, 1);
+  run(project, ["advance", "--to", "adjudication"]);
+  run(project, ["advance", "--to", "round_decision"]);
+  const missing = run(project, ["advance", "--to", "review"], { expectFail: true });
+  assert.match(String(missing.stderr), /当前 HEAD 的轮末 full regression gate/);
+  const fullSuite = testPolicyFixtures.fullSuite(project, ".review-evidence/round-1", testPolicy.gitTree(project, "HEAD"));
+  fullSuite.tested_commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  writeJson(project, ".review-evidence/round-1/full-suite.json", { full_suite: fullSuite });
+  run(project, ["record-round-regression", "--status", "pass", "--evidence", ".review-evidence/round-1/full-suite.json"]);
+  run(project, ["advance", "--to", "review"]);
+});
+
+function recordBatchedPendingFixture(project, { id, evidenceDir, formalTest, sourcePath, adjacentTests }) {
+  const focusedCommand = `node --test ${JSON.stringify(formalTest)}`;
+  const greenLog = `${evidenceDir}/green-focused.log`;
+  write(project, greenLog, loggedTestOutput(focusedCommand));
+  const implementation = `${evidenceDir}/implementation-result.md`;
+  testPolicyFixtures.appendReport(project, implementation, "Reviewctl GREEN Evidence", {
+    risk_assessment: "normal",
+    focused_suite: {
+      status: "pass", command: focusedCommand, exit_status: 0, test_paths: [formalTest],
+      tested_commit: null, tree_hash_before: null, tree_hash_after: null,
+      run_location: "main-workspace", workspace_clean_before: true, workspace_clean_after: true,
+      test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 }, log: greenLog,
+    },
+    quality_checks: {
+      status: "not_applicable",
+      command: "not_applicable: no formatter or linter applies to synthetic fixture",
+      reason: "no formatter or linter applies to synthetic fixture",
+    },
+  });
+  write(project, sourcePath, "module.exports = value => value.trim();\n");
+  write(project, formalTest, `require("node:test")("${id} regression", () => require("node:assert/strict").equal(require("../src/${path.basename(sourcePath)}")(" x "), "x"));\n`);
+  testPolicyFixtures.git(project, ["add", sourcePath, formalTest]);
+  testPolicyFixtures.git(project, ["commit", "-qm", `fix: ${id}`]);
+  const commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  const tree = testPolicy.gitTree(project, commit);
+  const implementationReport = path.join(project, implementation);
+  const implementationJson = testPolicy.parseJsonSection(fs.readFileSync(implementationReport, "utf8"), "Reviewctl GREEN Evidence", "fixture").value;
+  implementationJson.focused_suite.tested_commit = commit;
+  implementationJson.focused_suite.tree_hash_before = tree;
+  implementationJson.focused_suite.tree_hash_after = tree;
+  testPolicyFixtures.appendReport(project, implementation, "Reviewctl GREEN Evidence", implementationJson);
+  const implementationText = fs.readFileSync(implementationReport, "utf8");
+  fs.writeFileSync(implementationReport, `# Implementation Result\n\n## RED Phase\nThe focused regression failed before the repair.\n\n## GREEN Phase\nThe focused regression passed after the repair.\n\n${implementationText}`);
+  run(project, ["record-implementation", "--id", id, "--status", "fixed", "--commit", commit, "--test", formalTest]);
+  run(project, ["advance", "--to", "verification"]);
+
+  const reproduction = `${evidenceDir}/reproduce.test.js`;
+  const replayCommand = "node --test reproduction";
+  const replayHash = testPolicy.sha256File(path.join(project, reproduction));
+  const replayLog = `${evidenceDir}/verification-replay.log`;
+  write(project, replayLog, loggedTestOutput(replayCommand));
+  testPolicyFixtures.appendReport(project, `${evidenceDir}/replay-review.md`, "Reviewctl Replay Evidence", {
+    status: "pass", tested_commit: commit, tested_tree_hash: tree, tree_hash_before: tree,
+    tree_hash_after: tree, test_path: reproduction, test_sha256: replayHash,
+    command: replayCommand, exit_status: 0,
+  });
+  for (const file of adjacentTests) write(project, file, 'require("node:test")("adjacent", () => {});\n');
+  testPolicyFixtures.appendReport(project, `${evidenceDir}/verification-result.md`, "Reviewctl Verification Evidence", {
+    schema_version: 1, verdict: "batch_pending", risk_assessment: "normal",
+    implementation_full_suite_status: "not_run", implementation_focused_suite_status: "pass",
+    batch_pending: { round: 1, implementation_commit: commit, adjacent_tests: adjacentTests },
+    counterexample_replay: {
+      status: "pass", command: replayCommand, exit_status: 0, tested_commit: commit,
+      tree_hash_before: tree, tree_hash_after: tree, test_path: reproduction, test_sha256: replayHash,
+      test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 }, log: replayLog,
+    },
+  });
+  fs.appendFileSync(path.join(project, `${evidenceDir}/verification-result.md`), "\n**Final Verdict**: batch_pending\n");
+  run(project, ["record-verification", "--id", id, "--status", "batch_pending",
+    ...adjacentTests.flatMap(file => ["--adjacent-test", file])]);
+  return { commit, tree, implementation };
+}
+
+test("batched findings preserve replay evidence across sequential repairs and promote together", () => {
+  const project = makeProject();
+  init(project, 2);
+  const id = "R1-F001-FUNC";
+  const evidenceDir = setupAcceptedFinding(project, {
+    id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_func",
+  });
+  const secondId = "R1-F002-FUNC";
+  const secondEvidenceDir = `.review-evidence/round-1/${secondId}`;
+  addCandidate(project, 1, "FUNC-002");
+  write(project, `${secondEvidenceDir}/counterexample.md`, "# Second Counterexample\n");
+  write(project, `${secondEvidenceDir}/adjudication.md`, "# Adjudication\n\n## Decision\n**Status**: accepted\n");
+  write(project, `${secondEvidenceDir}/replay-review.md`, "# Replay Review\n\n**Status**: reproduced\n");
+  write(project, `${secondEvidenceDir}/reproduce.test.js`, "// second repro\n");
+  write(project, "tests/review/reproductions/r1_f002_second.test.js", "// formal second repro\n");
+  run(project, ["record-finding", "--id", secondId, "--role", "FUNC", "--original-id", "FUNC-002",
+    "--severity", "P2", "--decision", "accepted", "--reproduced", "true",
+    "--reproduction-status", "reproduced", "--evidence-dir", secondEvidenceDir,
+    "--change-origin", "pre-existing"]);
+  const baseline = path.join(project, ".review-evidence/baseline.md");
+  fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8")
+    .replace("Tiering mode: default", "Tiering mode: batched")
+    .replace("Focused test command: node --test", "Focused test command: node --test {test_paths}"));
+
+  run(project, ["advance", "--to", "repair"]);
+  const formalTest = "tests/fix.test.js";
+  write(project, "src/fix.js", "module.exports = value => value.trim();\n");
+  const focusedCommand = `node --test ${JSON.stringify(formalTest)}`;
+  const greenLog = `${evidenceDir}/green-focused.log`;
+  write(project, greenLog, loggedTestOutput(focusedCommand));
+  const implementation = `${evidenceDir}/implementation-result.md`;
+  testPolicyFixtures.appendReport(project, implementation, "Reviewctl GREEN Evidence", {
+    risk_assessment: "normal",
+    focused_suite: {
+      status: "pass", command: focusedCommand, exit_status: 0, test_paths: [formalTest],
+      tested_commit: null, tree_hash_before: null, tree_hash_after: null,
+      run_location: "main-workspace", workspace_clean_before: true, workspace_clean_after: true,
+      test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 }, log: greenLog,
+    },
+    quality_checks: {
+      status: "not_applicable",
+      command: "not_applicable: no formatter or linter applies to synthetic fixture",
+      reason: "no formatter or linter applies to synthetic fixture",
+    },
+  });
+  write(project, formalTest, 'require("node:test")("trim regression", () => require("node:assert/strict").equal(require("../src/fix")(" x "), "x"));\n');
+  testPolicyFixtures.git(project, ["add", "src/fix.js", formalTest]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "fix: trim input"]);
+  const commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  const tree = testPolicy.gitTree(project, commit);
+  const implementationReport = path.join(project, implementation);
+  let implementationText = fs.readFileSync(implementationReport, "utf8");
+  const implementationJson = testPolicy.parseJsonSection(implementationText, "Reviewctl GREEN Evidence", "fixture").value;
+  implementationJson.focused_suite.tested_commit = commit;
+  implementationJson.focused_suite.tree_hash_before = tree;
+  implementationJson.focused_suite.tree_hash_after = tree;
+  testPolicyFixtures.appendReport(project, implementation, "Reviewctl GREEN Evidence", implementationJson);
+  implementationText = fs.readFileSync(implementationReport, "utf8");
+  fs.writeFileSync(implementationReport, `# Implementation Result\n\n## RED Phase\nThe focused regression failed before the repair.\n\n## GREEN Phase\nThe focused regression passed after the repair.\n\n${implementationText}`);
+  write(project, greenLog, `COMMAND=${focusedCommand}\nEXIT_CODE=0\n`);
+  const unmarkedGreen = run(project, ["record-implementation", "--id", id, "--status", "fixed",
+    "--commit", commit, "--test", formalTest], { expectFail: true });
+  assert.match(String(unmarkedGreen.stderr), /run-logged 回执/);
+  write(project, greenLog, loggedTestOutput(focusedCommand));
+  execFileSync(process.execPath, [CLI, "record-implementation", "--id", id, "--status", "fixed",
+    "--commit", commit, "--test", formalTest, "--project", project], { cwd: project, stdio: "pipe" });
+
+  run(project, ["advance", "--to", "verification"]);
+  const reproduction = `${evidenceDir}/reproduce.test.js`;
+  const replayCommand = "node --test reproduction";
+  const replayHash = testPolicy.sha256File(path.join(project, reproduction));
+  const replayLog = `${evidenceDir}/verification-replay.log`;
+  write(project, replayLog, loggedTestOutput(replayCommand));
+  testPolicyFixtures.appendReport(project, `${evidenceDir}/replay-review.md`, "Reviewctl Replay Evidence", {
+    status: "pass", tested_commit: commit, tested_tree_hash: tree, tree_hash_before: tree,
+    tree_hash_after: tree, test_path: reproduction, test_sha256: replayHash,
+    command: replayCommand, exit_status: 0,
+  });
+  const adjacentTests = [
+    "tests/review/verifications/r1_f001_func_adjacent_normal.test.js",
+    "tests/review/verifications/r1_f001_func_adjacent_edge.test.js",
+  ];
+  for (const file of adjacentTests) write(project, file, 'require("node:test")("adjacent", () => {});\n');
+  testPolicyFixtures.appendReport(project, `${evidenceDir}/verification-result.md`, "Reviewctl Verification Evidence", {
+    schema_version: 1, verdict: "batch_pending", risk_assessment: "normal",
+    implementation_full_suite_status: "not_run", implementation_focused_suite_status: "pass",
+    batch_pending: { round: 1, implementation_commit: commit, adjacent_tests: adjacentTests },
+    counterexample_replay: {
+      status: "pass", command: replayCommand, exit_status: 0, tested_commit: commit,
+      tree_hash_before: tree, tree_hash_after: tree, test_path: reproduction, test_sha256: replayHash,
+      test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 }, log: replayLog,
+    },
+  });
+  fs.appendFileSync(path.join(project, `${evidenceDir}/verification-result.md`), "\n**Final Verdict**: batch_pending\n");
+  write(project, replayLog, `COMMAND=${replayCommand}\nEXIT_CODE=0\n`);
+  const unmarkedReplay = run(project, ["record-verification", "--id", id, "--status", "batch_pending",
+    ...adjacentTests.flatMap(file => ["--adjacent-test", file])], { expectFail: true });
+  assert.match(String(unmarkedReplay.stderr), /run-logged 回执/);
+  write(project, replayLog, loggedTestOutput(replayCommand));
+  run(project, ["record-verification", "--id", id, "--status", "batch_pending",
+    ...adjacentTests.flatMap(file => ["--adjacent-test", file])]);
+  write(project, replayLog, `COMMAND=${replayCommand}\nEXIT_CODE=0\n`);
+  const tamperedPending = run(project, ["validate"], { expectFail: true });
+  assert.match(String(tamperedPending.stderr), /run-logged 回执/);
+  write(project, replayLog, loggedTestOutput(replayCommand));
+  run(project, ["advance", "--to", "repair"]);
+  assert.equal(JSON.parse(run(project, ["status", "--json"])).state.active_finding, secondId);
+  const secondAdjacentTests = [
+    "tests/review/verifications/r1_f002_func_adjacent_normal.test.js",
+    "tests/review/verifications/r1_f002_func_adjacent_edge.test.js",
+  ];
+  recordBatchedPendingFixture(project, {
+    id: secondId,
+    evidenceDir: secondEvidenceDir,
+    formalTest: "tests/second-fix.test.js",
+    sourcePath: "src/second-fix.js",
+    adjacentTests: secondAdjacentTests,
+  });
+  const gateCommit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  const gateTree = testPolicy.gitTree(project, gateCommit);
+  run(project, ["validate"]);
+  run(project, ["advance", "--to", "round_decision"]);
+  assert.match(String(run(project, ["advance", "--to", "review"], { expectFail: true }).stderr), /当前 HEAD 的轮末 full regression gate/);
+
+  const fullEvidence = ".review-evidence/round-1/full-suite.json";
+  const fullRun = testPolicyFixtures.fullSuite(project, ".review-evidence/round-1", gateTree);
+  fullRun.tested_commit = gateCommit;
+  writeJson(project, fullEvidence, { full_suite: fullRun });
+  run(project, ["record-round-regression", "--status", "pass", "--evidence", fullEvidence]);
+  assert.match(String(run(project, ["advance", "--to", "review"], { expectFail: true }).stderr), /相邻测试批测未通过/);
+  recordAdjacentPass(project, "round");
+  run(project, ["advance", "--to", "review"]);
+
+  const { findings } = JSON.parse(run(project, ["status", "--json"]));
+  const finding = findings.find(item => item.id === id);
+  assert.equal(finding.verification, "pass");
+  assert.ok(finding.batch_resolution);
+  const secondFinding = findings.find(item => item.id === secondId);
+  assert.equal(secondFinding.verification, "pass");
+  assert.ok(secondFinding.batch_resolution);
+  assert.equal(finding.batch_resolution.implementation_report_sha256,
+    testPolicy.sha256File(path.join(project, implementation)));
+  run(project, ["validate"]);
+
+  const approvedImplementation = fs.readFileSync(path.join(project, implementation), "utf8");
+  const approvedGreenLog = fs.readFileSync(path.join(project, greenLog), "utf8");
+  write(project, greenLog, `COMMAND=${focusedCommand}\nEXIT_CODE=0\n`);
+  const tamperedGreen = run(project, ["validate"], { expectFail: true });
+  assert.match(String(tamperedGreen.stderr), /run-logged 回执/);
+  fs.writeFileSync(path.join(project, greenLog), approvedGreenLog);
+  write(project, implementation, `${approvedImplementation}\npost-promotion edit\n`);
+  const tamperedImplementation = run(project, ["validate"], { expectFail: true });
+  assert.match(String(tamperedImplementation.stderr), /implementation report hash/);
+  fs.writeFileSync(path.join(project, implementation), approvedImplementation);
+  run(project, ["validate"]);
+});
+
+test("batch-resolution receipt remains valid after re-entry archives its gates", () => {
+  const project = makeProject();
+  write(project, "tests/fix.test.js", "// formal TDD test\n");
+  testPolicyFixtures.git(project, ["add", "tests/fix.test.js"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "add formal test"]);
+  init(project, 2);
+  const baselinePath = path.join(project, ".review-evidence/baseline.md");
+  fs.writeFileSync(baselinePath, fs.readFileSync(baselinePath, "utf8")
+    .replace("Tiering mode: default", "Tiering mode: batched")
+    .replace("Focused test command: node --test", "Focused test command: node --test {test_paths}"));
+
+  const round = 1;
+  const id = "R1-F001-FUNC";
+  const evidenceDir = `.review-evidence/round-${round}/${id}`;
+  const oldHead = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  const oldTree = testPolicy.gitTree(project, oldHead);
+  const adjacentTests = [
+    "tests/review/verifications/r1_f001_func_adjacent_edge.test.js",
+    "tests/review/verifications/r1_f001_func_adjacent_normal.test.js",
+  ].sort();
+  const otherAdjacentTests = [
+    "tests/review/verifications/r1_f002_rel_adjacent_edge.test.js",
+    "tests/review/verifications/r1_f002_rel_adjacent_normal.test.js",
+  ].sort();
+  const aggregateAdjacentTests = [...adjacentTests, ...otherAdjacentTests].sort();
+  for (const file of aggregateAdjacentTests) write(project, file, "// adjacent test\n");
+
+  const focusedCommand = 'node --test "tests/fix.test.js"';
+  const greenLog = `${evidenceDir}/green-focused.log`;
+  write(project, greenLog, loggedTestOutput(focusedCommand));
+  testPolicyFixtures.appendReport(project, `${evidenceDir}/implementation-result.md`, "Reviewctl GREEN Evidence", {
+    risk_assessment: "normal",
+    focused_suite: {
+      status: "pass", command: focusedCommand, exit_status: 0, test_paths: ["tests/fix.test.js"],
+      tested_commit: oldHead, tree_hash_before: oldTree, tree_hash_after: oldTree,
+      run_location: "main-workspace", workspace_clean_before: true, workspace_clean_after: true,
+      test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 }, log: greenLog,
+    },
+    quality_checks: {
+      status: "not_applicable",
+      command: "not_applicable: no formatter or linter applies to synthetic fixture",
+      reason: "no formatter or linter applies to synthetic fixture",
+    },
+  });
+
+  const reproduction = `${evidenceDir}/reproduce.test.js`;
+  write(project, reproduction, "// replay fixture\n");
+  const replayHash = testPolicy.sha256File(path.join(project, reproduction));
+  const replayCommand = "node --test reproduction";
+  testPolicyFixtures.appendReport(project, `${evidenceDir}/replay-review.md`, "Reviewctl Replay Evidence", {
+    status: "pass", tested_commit: oldHead, tree_hash_before: oldTree, tree_hash_after: oldTree,
+    test_path: reproduction, test_sha256: replayHash, command: replayCommand,
+  });
+  const replayLog = `${evidenceDir}/verification-replay.log`;
+  write(project, replayLog, loggedTestOutput(replayCommand));
+  const verificationEvidence = {
+    schema_version: 1, verdict: "batch_pending", risk_assessment: "normal",
+    implementation_full_suite_status: "not_run", implementation_focused_suite_status: "pass",
+    batch_pending: { round, implementation_commit: oldHead, adjacent_tests: adjacentTests },
+    counterexample_replay: {
+      status: "pass", command: replayCommand, exit_status: 0, tested_commit: oldHead,
+      tree_hash_before: oldTree, tree_hash_after: oldTree, test_path: reproduction, test_sha256: replayHash,
+      test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 }, log: replayLog,
+    },
+  };
+  testPolicyFixtures.appendReport(project, `${evidenceDir}/verification-result.md`, "Reviewctl Verification Evidence", verificationEvidence);
+
+  const fullEvidence = `.review-evidence/round-${round}/full-suite.json`;
+  const fullRun = testPolicyFixtures.fullSuite(project, `.review-evidence/round-${round}`, oldTree);
+  fullRun.tested_commit = oldHead;
+  writeJson(project, fullEvidence, { full_suite: fullRun });
+  const fullGate = {
+    status: "pass", command: fullRun.command, tested_commit: oldHead, tree_hash: oldTree,
+    evidence_file: fullEvidence, evidence_sha256: testPolicy.sha256File(path.join(project, fullEvidence)),
+    run: fullRun, log_sha256: testPolicy.sha256File(path.join(project, fullRun.log)),
+  };
+
+  const adjacentLog = `.review-evidence/round-${round}/adjacent-original.log`;
+  const adjacentCommand = testPolicy.expandAdjacentCommand(testPolicy.parseBaselinePolicy(project).policy, aggregateAdjacentTests);
+  write(project, adjacentLog, `COMMAND=${adjacentCommand}\nEXIT_CODE=0\n`);
+  const adjacentBatch = {
+    status: "pass", test_paths: aggregateAdjacentTests, tested_commit: oldHead, tree_hash: oldTree,
+    command: adjacentCommand, exit_status: 0, log: adjacentLog,
+    log_sha256: testPolicy.sha256File(path.join(project, adjacentLog)),
+    test_count: aggregateAdjacentTests.length, failed_count: 0, failures: [],
+    test_hashes: Object.fromEntries(aggregateAdjacentTests.map(file => [file, testPolicy.sha256File(path.join(project, file))])),
+  };
+  const adjacentReportPath = path.join(project, `.review-evidence/round-${round}/adjacent-batch.md`);
+  const adjacentReportText = batch => `# Adjacent Test Batch\n\n## Reviewctl Adjacent Batch Evidence\n\n\`\`\`json\n${JSON.stringify(batch, null, 2)}\n\`\`\`\n`;
+  fs.writeFileSync(adjacentReportPath, adjacentReportText(adjacentBatch));
+
+  const state = {
+    current_round: round, current_phase: "round_decision",
+    adjacent_registry: [
+      ...adjacentTests.map(test_path => ({ round, finding_id: id, test_path })),
+      ...otherAdjacentTests.map(test_path => ({ round, finding_id: "R1-F002-REL", test_path })),
+    ],
+    final_audit: { preflight_batches: [] },
+    rounds: [{ round, regression_gate: fullGate, regression_gate_attempts: [], adjacent_batch: adjacentBatch }],
+  };
+  const finding = {
+    id, severity: "P2", decision: "accepted", verification: "batch_pending", implementation_status: "fixed",
+    commit: oldHead, test_files: ["tests/fix.test.js"], adjacent_tests: adjacentTests, adjacent_round: round,
+    verified_by: "agent", reproduced_by: "review-agent", manual: false, evidence_dir: evidenceDir,
+  };
+  const receipt = testPolicy.batchResolutionReceipt(project, finding, state, round);
+  assert.ok(receipt);
+  finding.verification = "pass";
+  finding.batch_resolution = receipt;
+
+  write(project, "README.md", "new audit repair checkpoint\n");
+  testPolicyFixtures.git(project, ["add", "README.md"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "audit repair checkpoint"]);
+  state.rounds[0].regression_gate = null;
+  state.rounds[0].regression_gate_attempts.push(fullGate);
+  state.rounds[0].adjacent_batch = null;
+  const archivePath = path.join(project, `.review-evidence/round-${round}/adjacent-batch-attempt-1.md`);
+  fs.copyFileSync(adjacentReportPath, archivePath);
+  fs.writeFileSync(adjacentReportPath, adjacentReportText({
+    status: "inconclusive", reason: "new audit repair requires rerun", test_paths: adjacentTests,
+    tested_commit: testPolicyFixtures.git(project, ["rev-parse", "HEAD"]),
+    tree_hash: testPolicy.gitTree(project, "HEAD"),
+  }));
+
+  assert.deepEqual(testPolicy.validateBatchResolution(project, finding, state), []);
+
+  const originalArchive = fs.readFileSync(archivePath, "utf8");
+  fs.writeFileSync(archivePath, adjacentReportText({ ...adjacentBatch, test_count: 0 }));
+  receipt.adjacent_report_sha256 = testPolicy.sha256File(archivePath);
+  assert.ok(testPolicy.validateBatchResolution(project, finding, state).some(error => /相邻批测计数非法|覆盖全部测试文件/.test(error)));
+  fs.writeFileSync(archivePath, originalArchive);
+  receipt.adjacent_report_sha256 = testPolicy.sha256File(archivePath);
+  assert.deepEqual(testPolicy.validateBatchResolution(project, finding, state), []);
+
+  write(project, "README.md", "later repair commit\n");
+  testPolicyFixtures.git(project, ["add", "README.md"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "later repair commit"]);
+  finding.commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  assert.ok(testPolicy.validateBatchResolution(project, finding, state)
+    .some(error => /tested_commit 必须包含该 finding 的修复提交/.test(error)));
+});
+
+test("adjudication entry allows only current-round staged canonical finding directories", () => {
+  const project = makeProject();
+  init(project, 2);
+  run(project, ["advance", "--to", "review"]);
+  addRoundHandoffs(project, 1);
+  fs.mkdirSync(path.join(project, ".review-evidence/round-1/R1-F001-FUNC"), { recursive: true });
+  run(project, ["advance", "--to", "adjudication"]);
+  const blocked = run(project, ["advance", "--to", "round_decision"], { expectFail: true });
+  assert.match(String(blocked.stderr), /目录存在但 findings.json 没有对应条目/);
+});
+
+test("batched GREEN requires the finding's focused TDD test for ordinary repairs", () => {
+  const project = makeProject();
+  init(project, 2);
+  const baseline = path.join(project, ".review-evidence/baseline.md");
+  fs.writeFileSync(baseline, fs.readFileSync(baseline, "utf8")
+    .replace("Tiering mode: default", "Tiering mode: batched")
+    .replace("Focused test command: node --test", "Focused test command: node --test {test_paths}"));
+  const id = "R1-F001-FUNC";
+  const evidence = setupAcceptedFinding(project, { id, role: "FUNC", original: "FUNC-001", severity: "P2", slug: "r1_f001_batched" });
+  run(project, ["advance", "--to", "repair"]);
+  write(project, evidence + "/implementation-result.md", "## RED Phase\nreproduced\n\n## GREEN Phase\nfixed\n");
+  write(project, "src/fix.js", "module.exports = 1;\n");
+  write(project, "tests/fix.test.js", "// R1-F001-FUNC\n");
+  const formalCommand = 'node --test "tests/fix.test.js"';
+  const greenLog = evidence + "/green-focused.log";
+  write(project, greenLog, loggedTestOutput(formalCommand));
+  testPolicyFixtures.git(project, ["add", "src/fix.js", "tests/fix.test.js"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "fix(review): " + id]);
+  const fix = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  const tree = testPolicy.gitTree(project, fix);
+  testPolicyFixtures.appendReport(project, evidence + "/implementation-result.md", "Reviewctl GREEN Evidence", {
+    risk_assessment: "normal",
+    focused_suite: {
+      status: "pass", command: formalCommand, exit_status: 0,
+      tested_commit: fix,
+      tree_hash_before: tree, tree_hash_after: tree, run_location: "main-workspace",
+      workspace_clean_before: true, workspace_clean_after: true,
+      test_paths: ["tests/fix.test.js"], test_counts: { total: 1, passed: 1, failed: 0, skipped: 0 }, log: greenLog,
+    },
+    quality_checks: {
+      status: "not_applicable",
+      command: "not_applicable: no formatter or linter applies to synthetic fixture",
+      reason: "no formatter or linter applies to synthetic fixture",
+    },
+  });
+  execFileSync(process.execPath, [CLI, "record-implementation", "--id", id, "--status", "fixed", "--commit", fix,
+    "--test", "tests/fix.test.js"], { cwd: project, stdio: "ignore" });
+  const implementation = testPolicy.parseImplementationEvidence(project, path.join(project, evidence, "implementation-result.md"), tree,
+    { finding: { ...JSON.parse(fs.readFileSync(path.join(project, ".review-evidence/findings.json"), "utf8")).findings[0], test_files: ["tests/fix.test.js"], implementation_status: "fixed" } });
+  assert.deepEqual(implementation.errors, []);
+  const missing = { ...implementation.evidence };
+  delete missing.focused_suite;
+  testPolicyFixtures.appendReport(project, evidence + "/implementation-result.md", "Reviewctl GREEN Evidence", missing);
+  const rejected = testPolicy.parseImplementationEvidence(project, path.join(project, evidence, "implementation-result.md"), tree,
+    { finding: { severity: "P2", test_files: ["tests/fix.test.js"], implementation_status: "fixed" } });
+  assert.match(rejected.errors.join("; "), /focused/);
+  const fullSuite = testPolicyFixtures.fullSuite(project, evidence, tree, evidence + "/green-full.log");
+  fullSuite.tested_commit = fix;
+  testPolicyFixtures.appendReport(project, evidence + "/implementation-result.md", "Reviewctl GREEN Evidence", {
+    risk_assessment: "high", risk_reason: "shared authentication boundary",
+    full_suite: fullSuite,
+    quality_checks: {
+      status: "not_applicable",
+      command: "not_applicable: no formatter or linter applies to synthetic fixture",
+      reason: "no formatter or linter applies to synthetic fixture",
+    },
+  });
+  const highRisk = testPolicy.parseImplementationEvidence(project, path.join(project, evidence, "implementation-result.md"), tree,
+    { finding: { severity: "P1", reproduced_by: "agent", test_files: ["tests/fix.test.js"], implementation_status: "fixed", commit: fix } });
+  assert.deepEqual(highRisk.errors, []);
 });
 
 test("scaled fast profiles require retained and uncovered semantics", () => {
@@ -2318,9 +2881,7 @@ test("project test layout governs the whole workflow and keeps temporary files o
   const log = ".review-evidence/round-1/custom.log";
   run(project, ["run-logged", "--command", plan.command, "--log", log]);
   assert.match(fs.readFileSync(path.join(project, log), "utf8"), /^(?:# pass|ℹ pass) 2$/m);
-  run(project, ["record-adjacent-batch", "--status", "pass", "--command", plan.command, "--exit-status", "0",
-    "--tree-hash", git("rev-parse", "HEAD^{tree}"), "--tested-commit", git("rev-parse", "HEAD"),
-    "--log", log, "--test-count", "2", "--failed-count", "0"]);
+  recordAdjacentPass(project, "round");
   run(project, ["validate"]);
   assert.deepEqual(JSON.parse(run(project, ["adjacent-plan", "--scope", "all"])).test_paths, paths);
 });
@@ -2968,7 +3529,7 @@ test("a failed final audit can report INCOMPLETE", () => {
     "--auditor", "test-auditor",
   ]);
   run(project, ["advance", "--to", "report"]);
-  run(project, ["finalize", "--status", "incomplete"]);
+  run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]);
   const state = JSON.parse(
     fs.readFileSync(path.join(project, ".review-evidence/state.json"), "utf8")
   );
@@ -3050,7 +3611,7 @@ for (const [mode, status] of [
     const error = run(project, ["finalize", "--status", target], { expectFail: true });
     if (status === "complete") assert.match(String(error.stderr), /终审提交.*HEAD/);
   }
-  run(project, ["finalize", "--status", "incomplete"]);
+  run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]);
   if (status === "complete") {
     const audit = JSON.parse(run(project, ["status", "--json"])).state.final_audit.attempts[0];
     assert.equal(audit.status, "complete");
@@ -3075,7 +3636,7 @@ test("an amended audit with new issues can only close incomplete and preserves i
   assert.match(String(run(project, ["advance", "--to", "adjudication"], { expectFail: true }).stderr), /advance --to report/);
   run(project, ["advance", "--to", "report"]);
   run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"], { expectFail: true });
-  run(project, ["finalize", "--status", "incomplete"]);
+  run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]);
   run(project, ["validate"]);
   assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), /只记录了 0 个 finding/);
   assert.ok(fs.existsSync(path.join(project, dir, "inbox/FA-001/counterexample.md")));
@@ -3125,7 +3686,7 @@ for (const phase of ["adjudication", "round_decision"]) test(`amend during audit
     const error = run(project, ["finalize", "--status", status, "--ack-empty-coverage"], { expectFail: true });
     assert.match(String(error.stderr), /终审提交.*HEAD/);
   }
-  assert.match(run(project, ["finalize", "--status", "incomplete"]), /终审提交.*HEAD/);
+  assert.match(run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]), /终审提交.*HEAD/);
   const after = snapshot();
   assert.equal(after.state.overall_status, "incomplete");
   assert.equal(after.state.final_audit.reentry_pending, false);
@@ -3234,12 +3795,8 @@ for (const scope of ["round", "all"]) {
       cli(...blocked, "--reason", "Round runner unavailable (```log and ~~~json)");
       assert.equal(state().rounds[0].adjacent_batch.log, undefined);
       if (scope === "all") {
-        const { command } = JSON.parse(cli("adjacent-plan", "--scope", "round"));
-        const log = ".review-evidence/round-1/ran.log";
-        cli("run-logged", "--command", command, "--log", log);
-        cli("record-adjacent-batch", "--status", "pass", "--command", command, "--exit-status", "0",
-          "--tree-hash", testPolicy.gitTree(project, "HEAD"), "--tested-commit", testPolicyFixtures.git(project, ["rev-parse", "HEAD"]),
-          "--log", log, "--test-count", "2", "--failed-count", "0");
+        const receipt = recordAdjacentPass(project, "round");
+        const log = receipt.manifest.runs[0].log;
         assert.match(fs.readFileSync(path.join(project, ".review-evidence/round-1/adjacent-batch-attempt-1.md"), "utf8"), /Round runner unavailable/);
         const original = fs.readFileSync(path.join(project, log));
         write(project, log, "altered\n");
@@ -3259,18 +3816,34 @@ for (const scope of ["round", "all"]) {
       for (const target of ["review", "final_audit"]) {
         assert.match(String(run(project, ["advance", "--to", target], { expectFail: true }).stderr), /blocked/);
       }
-      write(project, file, "// modified\n");
-      assert.match(String(run(project, ["advance", "--to", "report"], { expectFail: true }).stderr), /hash/);
-      write(project, file, source);
+      if (scope === "all") fs.unlinkSync(path.join(project, file));
+      else write(project, file, "// modified\n");
+      if (scope === "all") {
+        const preTransitionDrift = run(project, ["validate", "--json"], { expectFail: true });
+        const preTransitionErrors = JSON.parse(String(preTransitionDrift.stdout)).errors.join("\n");
+        assert.match(preTransitionErrors, /adjacent test 不存在|相邻测试不存在/);
+      }
       assert.match(cli("advance", "--to", "report"), /finalize --status incomplete/);
       assert.equal(state().final_audit_attempt, 0);
-      cli("validate");
-      for (const status of ["converged", "converged_with_manual_merge"]) {
-        assert.match(String(run(project, ["finalize", "--status", status], { expectFail: true }).stderr), reason);
+      if (scope === "all") {
+        const driftValidation = run(project, ["validate", "--json"], { expectFail: true });
+        assert.match(JSON.parse(String(driftValidation.stdout)).errors.join("\n"), /adjacent test 不存在|相邻测试不存在/);
+      } else {
+        const driftValidation = run(project, ["validate", "--json"], { expectFail: true });
+        assert.match(JSON.parse(String(driftValidation.stdout)).errors.join("\n"), /adjacent test hash 不匹配/);
       }
-      assert.match(cli("finalize", "--status", "incomplete"), reason);
-      assert.match(fs.readFileSync(path.join(project, ".review-evidence/final-report.md"), "utf8"), reason);
-      fs.unlinkSync(path.join(project, file));
+      for (const status of ["converged", "converged_with_manual_merge"]) {
+        assert.match(String(run(project, ["finalize", "--status", status], { expectFail: true }).stderr), /adjacent test|相邻测试|Round runner unavailable|Aggregate runner unavailable/);
+      }
+      const incompleteReason = scope === "round" ? "Round runner unavailable" : "Aggregate runner unavailable";
+      assert.match(cli("finalize", "--status", "incomplete", "--reason", incompleteReason), reason);
+      const reportPath = path.join(project, ".review-evidence/final-report.md");
+      const reportText = fs.readFileSync(reportPath, "utf8");
+      assert.match(reportText, reason);
+      if (scope === "all") assert.match(reportText, /adjacent test|相邻测试/);
+      assert.match(reportText, new RegExp(incompleteReason));
+      assert.equal(state().final_report_sha256, generatedReportFingerprint(fs.readFileSync(reportPath, "utf8")));
+      if (fs.existsSync(path.join(project, file))) fs.unlinkSync(path.join(project, file));
       fs.unlinkSync(path.join(project, normal));
       fs.appendFileSync(path.join(project, formal), "// Changed after cleanup\n");
       cli("validate");
@@ -3304,7 +3877,7 @@ test("audit reentry with an inconclusive adjacent batch can only report incomple
   run(project, ["advance", "--to", "verification"]);
   write(project, evidence + "/verification-result.md", "Manual verification\n**Final Verdict**: pass\n");
   const paths = ["normal", "edge"].map(kind => `tests/review/verifications/r2_f001_func_adjacent_${kind}.test.js`);
-  for (const file of paths) write(project, file, "// adjacent fixture\n");
+  for (const file of paths) write(project, file, 'require("node:test")("adjacent fixture", () => {});\n');
   run(project, ["record-verification", "--id", id, "--status", "pass", "--adjacent-test", paths[0], "--adjacent-test", paths[1]]);
   run(project, ["advance", "--to", "round_decision"]);
 
@@ -3316,9 +3889,7 @@ test("audit reentry with an inconclusive adjacent batch can only report incomple
   run(project, ["record-adjacent-batch", ...batch, "--status", "inconclusive", "--reason", "Runner unavailable",
     "--log", log, "--exit-status", "1", "--test-count", "0"]);
   const audit = ".review-evidence/round-2/final-audit/attempt-1";
-  write(project, audit + "/aggregate.log", `COMMAND=${command}\nEXIT_CODE=0\n`);
-  run(project, ["record-final-adjacent-batch", "--attempt", "1", ...batch, "--status", "pass",
-    "--log", audit + "/aggregate.log", "--exit-status", "0", "--test-count", "2"]);
+  recordAdjacentPass(project, "all", 1);
   // run() would automatically replace the blocked round batch with a pass.
   execFileSync(process.execPath, [CLI, "advance", "--to", "final_audit"], { cwd: project });
   write(project, audit + "/blind-scan.md", "review_status: complete\nPossible issue.\n");
@@ -3338,7 +3909,7 @@ test("audit reentry with an inconclusive adjacent batch can only report incomple
     const error = run(project, ["finalize", "--status", status], { expectFail: true });
     assert.match(String(error.stderr), /round 2.*相邻测试.*inconclusive/);
   }
-  assert.match(run(project, ["finalize", "--status", "incomplete"]), /round 2.*相邻测试.*inconclusive/);
+  assert.match(run(project, ["finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"]), /round 2.*相邻测试.*inconclusive/);
 });
 
 for (const gate of ["blocked full", "failed full", "blocked adjacent", "failed adjacent"]) {
@@ -3424,7 +3995,7 @@ for (const gate of ["blocked full", "failed full", "blocked adjacent", "failed a
     assert.match(cli("advance", "--to", "report"), /finalize --status incomplete/);
     cli("validate");
     for (const status of ["converged", "converged_with_manual_merge"]) assertCommandFails(project, ["finalize", "--status", status]);
-    assert.match(cli("finalize", "--status", "incomplete"), /accepted finding.*预算/);
+    assert.match(cli("finalize", "--status", "incomplete", "--reason", "fixture is intentionally incomplete"), /accepted finding.*预算/);
     assert.deepStrictEqual(state().rounds, before.rounds);
   });
 }
@@ -3473,17 +4044,16 @@ test("final audit reopens the same round for two repairs before adjacent batchin
   assert.match(String(run(project, ["advance", "--to", "report"], { expectFail: true }).stderr), /相邻测试/);
   const plan = JSON.parse(run(project, ["adjacent-plan", "--scope", "round"]));
   assert.equal(plan.test_paths.length, 4);
-  const log = ".review-evidence/round-2/reopened-adjacent.log";
-  write(project, log, `COMMAND=${plan.command}\nEXIT_CODE=0\n`);
-  run(project, ["record-adjacent-batch", "--status", "pass", "--command", plan.command, "--exit-status", "0",
-    "--tree-hash", testPolicy.gitTree(project, "HEAD"), "--tested-commit", testPolicyFixtures.git(project, ["rev-parse", "HEAD"]),
-    "--log", log, "--test-count", "4", "--failed-count", "0"]);
-  assert.match(state().next_action, /advance --to report/);
+  recordAdjacentPass(project, "round");
+  assert.match(state().next_action, /advance --to final_audit/);
+  run(project, ["advance", "--to", "final_audit"]);
+  const attempt2 = ".review-evidence/round-2/final-audit/attempt-2";
+  write(project, `${attempt2}/blind-scan.md`, "review_status: complete\nChecked both cases again.\n");
+  testPolicyFixtures.writeAuditEvidence(project, attempt2, "pass", 0);
+  run(project, ["record-audit", "--attempt", "2", "--status", "complete", "--new-issues", "0", "--auditor", "auditor-2"]);
   run(project, ["advance", "--to", "report"]);
-  const output = run(project, ["finalize", "--status", "incomplete"]);
-  assert.match(output, /accepted finding.*预算/);
-  assert.doesNotMatch(output, /缺少终审前全历史相邻测试批测/);
-  assert.equal(state().overall_status, "incomplete");
+  run(project, ["finalize", "--status", "converged"]);
+  assert.equal(state().overall_status, "converged");
 });
 
 test("accepted final-audit finding can trigger a new round and re-audit", () => {
@@ -3557,6 +4127,81 @@ test("accepted final-audit finding can trigger a new round and re-audit", () => 
   run(project, ["record-audit", "--attempt", "2", "--status", "complete", "--new-issues", "0", "--auditor", "second-auditor"]);
   run(project, ["advance", "--to", "report"]);
   run(project, ["finalize", "--status", "converged"]);
+});
+
+test("accepted final-audit finding at max_rounds can re-audit without another broad round", () => {
+  const project = makeProject();
+  setupTwoCleanRounds(project);
+  const firstAudit = ".review-evidence/round-2/final-audit/attempt-1";
+  write(project, firstAudit + "/blind-scan.md", "review_status: complete\nFound one repairable issue.\n");
+  testPolicyFixtures.writeAuditEvidence(project, firstAudit, "pass", 1);
+  run(project, ["record-audit", "--attempt", "1", "--status", "complete", "--new-issues", "1", "--auditor", "auditor-1"]);
+  run(project, ["advance", "--to", "adjudication"]);
+
+  const id = "R2-F001-FUNC";
+  const evidence = ".review-evidence/round-2/" + id;
+  write(project, evidence + "/counterexample.md", "# Counterexample\n");
+  write(project, evidence + "/adjudication.md", "## Decision\n**Status**: accepted\n");
+  write(project, evidence + "/replay-review.md", "# Replay Review\n\n**Status**: reproduced\n");
+  write(project, evidence + "/reproduce.test.js", "// replay fixture\n");
+  write(project, "tests/review/reproductions/r2_f001_audit_limit.test.js", "// formal reproduction\n");
+  run(project, ["record-finding", "--id", id, "--role", "FUNC", "--original-id", "FA-001",
+    "--source", "final-audit", "--audit-attempt", "1", "--severity", "P2", "--decision", "accepted",
+    "--reproduced", "true", "--reproduction-status", "reproduced", "--change-origin", "pre-existing"]);
+  run(project, ["advance", "--to", "repair"]);
+  write(project, evidence + "/implementation-result.md", "# Implementation Result\n\n## RED Phase\nreproduced\n\n## GREEN Phase\nfixed\n");
+  write(project, "src/audit-limit.js", "module.exports = value => value.trim();\n");
+  write(project, "tests/audit-limit.test.js", "// R2-F001-FUNC\n");
+  testPolicyFixtures.git(project, ["add", "src/audit-limit.js", "tests/audit-limit.test.js"]);
+  testPolicyFixtures.git(project, ["commit", "-qm", "fix(review): R2-F001-FUNC"]);
+  const commit = testPolicyFixtures.git(project, ["rev-parse", "HEAD"]);
+  run(project, ["record-implementation", "--id", id, "--status", "fixed", "--commit", commit, "--test", "tests/audit-limit.test.js"]);
+  run(project, ["advance", "--to", "verification"]);
+  write(project, evidence + "/verification-result.md", "# Verification Result\n\n**Final Verdict**: pass\n");
+  const adjacent = [
+    "tests/review/verifications/r2_f001_func_adjacent_normal.test.js",
+    "tests/review/verifications/r2_f001_func_adjacent_edge.test.js",
+  ];
+  for (const file of adjacent) write(project, file, 'require("node:test")("adjacent", () => {});\n');
+  run(project, ["record-verification", "--id", id, "--status", "pass", ...adjacent.flatMap(file => ["--adjacent-test", file])]);
+  run(project, ["advance", "--to", "round_decision"]);
+  const beforeAudit = JSON.parse(run(project, ["status", "--json"])).state;
+  assert.equal(beforeAudit.rounds_consumed, 2);
+  assert.equal(beforeAudit.can_trigger_new_round, false);
+  const missingPreflight = run(project, ["advance", "--to", "final_audit"], { expectFail: true });
+  assert.match(String(missingPreflight.stderr), /相邻测试.*未通过/);
+  run(project, ["advance", "--to", "final_audit"]);
+  const afterAudit = JSON.parse(run(project, ["status", "--json"])).state;
+  assert.equal(afterAudit.final_audit_attempt, 2);
+  assert.equal(afterAudit.rounds_consumed, 2);
+  assert.equal(afterAudit.rounds.length, 2);
+
+  const secondAudit = ".review-evidence/round-2/final-audit/attempt-2";
+  write(project, secondAudit + "/blind-scan.md", "review_status: complete\nNo new issues.\n");
+  testPolicyFixtures.writeAuditEvidence(project, secondAudit);
+  run(project, ["record-audit", "--attempt", "2", "--status", "complete", "--new-issues", "0", "--auditor", "auditor-2"]);
+  run(project, ["advance", "--to", "report"]);
+  run(project, ["finalize", "--status", "incomplete", "--reason", "fixture completed max-rounds re-audit"]);
+  run(project, ["validate"]);
+});
+
+test("audit reentry at the round limit ignores retired failures and respects current gates", () => {
+  const state = {
+    final_audit_attempt: 1,
+    final_audit: { reentry_after_round: 2, attempts: [{ attempt: 1, round: 2 }] },
+    current_round: 2,
+    rounds_consumed: 2,
+    rounds: [{ round: 2, regression_gate_attempts: [{ status: "fail" }],
+      regression_gate: { status: "pass" }, adjacent_batch: { status: "pass" } }],
+  };
+  const config = { max_rounds: 2 };
+  const findings = [{ decision: "accepted" }];
+  assert.equal(auditReentryTarget(state, config, findings), "final_audit");
+  state.rounds[0].regression_gate = { status: "fail" };
+  assert.equal(auditReentryTarget(state, config, findings), "report");
+  state.rounds[0].regression_gate = { status: "pass" };
+  state.rounds[0].adjacent_batch = { status: "blocked" };
+  assert.equal(auditReentryTarget(state, config, findings), "report");
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -40,6 +40,7 @@ const DECISIONS = ["accepted", "deferred", "rejected", "needs-evidence"];
 const DEFERRED_REVIEW_ACTIONS = ["include", "continue", "reject"];
 const VERIFICATIONS = [
   "pending",
+  "batch_pending",
   "pass",
   "fail",
   "inconclusive",
@@ -180,6 +181,7 @@ function defaultState(config) {
     last_full_run: null,
     last_completed_event: "initialized",
     next_action: "建立 baseline 并进入 review",
+    final_report_sha256: null,
     blockers: [],
     authorizations: [],
     rounds: [],
@@ -270,13 +272,22 @@ function lastAudit(state) {
   return attempts && attempts.find((attempt) => attempt.attempt === state.final_audit_attempt) || null;
 }
 
-function auditReentryTarget(state, config, auditFindings) {
+function auditReentryTarget(state, config, auditFindings = []) {
   if (state.final_audit_attempt >= 3) return "report";
   // The follow-up review may itself have used the last regular round.
   const auditedRound = lastAudit(state)?.round ?? state.final_audit.reentry_after_round;
   if (state.rounds_consumed > auditedRound) return "final_audit";
-  return auditFindings.some((finding) => finding.decision === "accepted") && canTriggerNewRound(state, config)
-    ? "review" : "report";
+  if (auditFindings.some((finding) => finding.decision === "accepted")) {
+    if (canTriggerNewRound(state, config)) return "review";
+    // An audit-triggered repair still needs an independent re-audit after the
+    // regular budget is exhausted. It does not consume a new broad-scan round.
+    const round = Array.isArray(state.rounds) ? roundEntry(state, state.current_round) : null;
+    const latestFullGate = round?.regression_gate ?? round?.regression_gate_attempts?.at(-1);
+    const gateBlocked = [latestFullGate, round?.adjacent_batch]
+      .some(gate => ["fail", "inconclusive", "blocked"].includes(gate?.status));
+    if (state.rounds_consumed >= config.max_rounds && !gateBlocked) return "final_audit";
+  }
+  return "report";
 }
 
 function validateConfig(config) {
@@ -303,6 +314,10 @@ function validateState(state, config) {
   const errors = [];
   if (state.schema_version !== SCHEMA_VERSION) errors.push("state.json schema_version 必须为 1");
   if (!STATUSES.includes(state.overall_status)) errors.push(`overall_status 非法：${state.overall_status}`);
+  if (state.final_report_sha256 !== undefined && state.final_report_sha256 !== null &&
+      (typeof state.final_report_sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(state.final_report_sha256))) {
+    errors.push("final_report_sha256 必须是 64 位 SHA-256 或 null");
+  }
   if (!PHASES.includes(state.current_phase)) errors.push(`current_phase 非法：${state.current_phase}`);
   if (!Number.isInteger(state.current_round) || state.current_round < 1) {
     errors.push("current_round 必须是 >= 1 的整数");
@@ -585,6 +600,23 @@ function validateFindings(data) {
     if (finding.verification === "pass" && finding.decision !== "accepted") {
       errors.push(`${label}: 只有 accepted 可以 verification=pass`);
     }
+    if (finding.verification === "batch_pending") {
+      if (finding.decision !== "accepted") errors.push(`${label}: batch_pending 必须是 accepted`);
+      if (finding.severity !== "P2" && finding.severity !== "P3") errors.push(`${label}: batch_pending 只适用于 P2/P3`);
+      if (finding.manual === true || finding.reproduced_by === "main-agent" || finding.verified_by !== "agent") {
+        errors.push(`${label}: 手工、主代理复现或主代理验证的 finding 不能 batch_pending`);
+      }
+      if (finding.implementation_status !== "fixed" || !finding.commit || ["none", "unavailable"].includes(finding.commit)) {
+        errors.push(`${label}: batch_pending 必须有 fixed 修复提交`);
+      }
+      if (!Array.isArray(finding.test_files) || finding.test_files.length === 0) errors.push(`${label}: batch_pending 缺少正式 TDD 测试文件`);
+      if (!Array.isArray(finding.adjacent_tests) || finding.adjacent_tests.length < 2 || !Number.isInteger(finding.adjacent_round)) {
+        errors.push(`${label}: batch_pending 必须有至少 2 个相邻测试和 adjacent_round`);
+      }
+      if (!ADJACENT_STATUSES.includes(finding.adjacent_status)) {
+        errors.push(`${label}: batch_pending adjacent_status 非法`);
+      }
+    }
     if (finding.verification === "pass" && !["fixed", "already_fixed"].includes(finding.implementation_status)) {
       errors.push(`${label}: verification=pass 前必须记录 implementation_status`);
     }
@@ -598,6 +630,12 @@ function validateFindings(data) {
       if ((finding.adjacent_tests || []).length > 0 && !ADJACENT_STATUSES.includes(finding.adjacent_status || "pending")) {
         errors.push(`${label}: 有相邻测试时 adjacent_status 非法`);
       }
+      if (finding.batch_resolution && (finding.batch_resolution.round !== finding.adjacent_round ||
+          !Array.isArray(finding.adjacent_tests) || finding.adjacent_tests.length < 2)) {
+        errors.push(`${label}: batch_resolution 必须对应原 batch_pending 轮次与相邻测试`);
+      }
+    } else if (finding.batch_resolution !== undefined) {
+      errors.push(`${label}: batch_resolution 只允许已提升为 pass 的 finding`);
     }
     if (finding.verification === "blocked_by_user_changes") {
       if (finding.decision !== "accepted") errors.push(`${label}: blocked_by_user_changes 必须是 accepted`);
@@ -617,7 +655,7 @@ function validateFindings(data) {
 }
 
 function isTerminal(finding) {
-  if (finding.verification === "pass" || finding.verification === "blocked_by_user_changes") return true;
+  if (finding.verification === "pass" || finding.verification === "batch_pending" || finding.verification === "blocked_by_user_changes") return true;
   return finding.unresolved === true;
 }
 

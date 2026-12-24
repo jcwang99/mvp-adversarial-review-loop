@@ -15,6 +15,12 @@ function hash(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function generatedReportFingerprint(text) {
+  const marker = "<!-- END GENERATED -->";
+  const markerIndex = String(text).indexOf(marker);
+  return markerIndex < 0 ? null : hash(String(text).slice(0, markerIndex + marker.length));
+}
+
 function cell(value) {
   if (value === null || value === undefined || value === "") return "-";
   return String(value).replace(/\|/g, "\\|");
@@ -170,4 +176,4 @@ function verifyViews(project, state, config, data) {
   return errors;
 }
 
-module.exports = { renderRunState, renderFindingsIndex, writeViews, verifyViews, hash };
+module.exports = { renderRunState, renderFindingsIndex, writeViews, verifyViews, hash, generatedReportFingerprint };

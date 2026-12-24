@@ -230,7 +230,7 @@ test("main-agent fallback requires full verification for either role, including 
   }
 });
 
-test("main-agent fallback requires GREEN full only when known before commit", (t) => {
+test("verification risk escalation requires both GREEN full and independent verification full", (t) => {
   const project = initializedProject(t);
   testPolicyFixtures.writeBaseline(project);
   const baseline = ".review-evidence/baseline.md";
@@ -258,8 +258,12 @@ test("main-agent fallback requires GREEN full only when known before commit", (t
   evidence.implementation_fast_suite_status = "pass";
   testPolicyFixtures.appendReport(project, file, "Reviewctl Verification Evidence", evidence);
   const verify = item => testPolicy.validateVerificationEvidence(project, item, {}, path.join(project, file), tree);
+  assert.match(verify({ ...finding, verified_by: "agent" }).join("\n"), /implementation_full_suite_status 必须为 pass/);
+  testPolicyFixtures.writeGreenEvidence(project, dir, tree);
+  evidence.implementation_full_suite_status = "pass";
+  testPolicyFixtures.appendReport(project, file, "Reviewctl Verification Evidence", evidence);
+  assert.deepEqual(verify({ ...finding, verified_by: "agent" }), []);
   assert.deepEqual(verify({ ...finding, verified_by: "main-agent" }), []);
-  assert.match(verify({ ...finding, verified_by: "main-agent", reproduced_by: "main-agent" }).join("\n"), /GREEN full_suite/);
 });
 
 test("finding scopes reject typos and leave other authorization scopes intact", (t) => {
@@ -451,7 +455,7 @@ test("audit reconciles its candidate inbox and an explicit adverse overall asses
   assert.equal(read(project, ".review-evidence/state.json").final_audit.attempts[0].full_evidence.overall_status, "fail");
   run(project, ["validate"]);
   run(project, ["finalize", "--status", "converged", "--ack-empty-coverage"], /不满足 converged/);
-  run(project, ["finalize", "--status", "incomplete"]);
+  run(project, ["finalize", "--status", "incomplete", "--reason", "authorized fixture cannot converge"]);
   assert.equal(read(project, ".review-evidence/state.json").overall_status, "incomplete");
   run(project, ["validate"]);
 });

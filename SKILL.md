@@ -26,18 +26,18 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 
 ## 1. 测试与证据
 
-适用于不同语言及混合仓库。Node.js 和 Git 用于编排，项目使用自己的工具链。主代理在 baseline 根据 CI 和测试发现规则确定[项目测试契约](references/evidence-structure.md#项目测试契约)，将临时根目录（下文 `<root>`，默认 `tests/review`）、命名模板和执行方式交给各角色。按实测耗时和覆盖范围选模式。希望减少全量次数、且有能覆盖普通修复的快速套件时，优先选 `progressive`。沿用已确认的模式。每次 full 都按项目声明的完整命令、原始长测尺度和资源条件执行。
+适用于不同语言及混合仓库。Node.js 和 Git 用于编排，项目使用自己的工具链。主代理在 baseline 根据 CI 和测试发现规则确定[项目测试契约](references/evidence-structure.md#项目测试契约)，将临时根目录（下文 `<root>`，默认 `tests/review`）、命名模板和执行方式交给各角色。保持完整测试覆盖的前提下选择成本最低的模式。若能按 finding 精确运行已登记的正式测试，优先采用 `batched`，尤其适合 Rust、Java 等编译成本高的项目。它逐项运行正式 TDD 测试，再在轮末对最终 HEAD 跑一次 full 和一次相邻测试聚合。正式测试无法可靠定向、但已有可信快速套件时选 `progressive`；两种选择都不可靠时沿用 `default` 或 `full-everywhere`。沿用已确认的模式。每次 full 都按项目声明的完整命令、原始长测尺度和资源条件执行。
 
-| 被评审项目的门禁 | progressive | default | full-everywhere |
-|---|---|---|---|
-| 基线 | full | full | full |
-| 普通风险 P2/P3 修复提交前 | fast | full | full |
-| 普通修复的独立验证 | 修复后反例 + impacted | 修复后反例 + impacted | 修复后反例 + full |
-| P0/P1 或高风险修复 | 提交前 full，验证者独立 full | 同左 | 同左 |
-| 常规轮末 | 当前 HEAD 的 full 证据，先检查复用 | 无额外 full | 无额外 full |
-| 每次终审 | 同一位审计代理在盲扫落盘后运行一次 full | 同左 | 同左 |
+| 被评审项目的门禁 | batched | progressive | default | full-everywhere |
+|---|---|---|---|---|
+| 基线 | full | full | full | full |
+| 普通风险 P2/P3 修复提交前 | finding 正式测试 focused | fast | full | full |
+| 普通修复的独立验证 | 逐项重放反例并写至少 2 个相邻测试，登记 `batch_pending` | 修复后反例 + focused（无法可靠按正式测试路径选择时退回 impacted） | 修复后反例 + impacted | 修复后反例 + full |
+| P0/P1 或高风险修复 | 提交前 full，验证者独立 full | 同左 | 同左 | 同左 |
+| 常规轮末 | 最终 HEAD 的 full 和全轮相邻测试聚合各一次；绑定同一 HEAD 后将普通项升级为 pass | 当前 HEAD 的 full，先检查复用 | 无额外 full | 无额外 full |
+| 每次终审 | 同一位审计代理在盲扫落盘后运行一次 full | 同左 | 同左 | 同左 |
 
-轮末复用条件见 `references/phase-playbooks.md` §5.2。风险不明按高风险处理。每个修复仍须先证明 RED，提交前通过适用的代码质量门禁。`already_fixed` 的例外和高风险路径见 `references/tdd-and-commit.md`。混合仓库在 baseline 按文件后缀配置相邻命令。主代理按轮及终审 attempt 分别检查 `adjacent-plan`，用 `run-adjacent` 分组实跑并按日志登记，见阶段手册 §5.3。
+`batched` 提交前逐项运行 finding 正式测试，保留 TDD GREEN。普通风险 P2/P3 的独立验证逐项重放修复后的反例并编写至少 2 个相邻测试，不运行逐项回归。用 `record-verification --status batch_pending` 登记后继续下一个 finding。轮末由主代理对最终 HEAD 运行一次 full 和一次相邻测试聚合。两者都通过且提交与 tree 相同后，CLI 才把这些 finding 提升为 `pass`。失败、阻塞、未完成或提交不一致时保留 `batch_pending`。P0/P1、高风险、主代理复现/验证、手工 finding 和 `already_fixed` 仍逐项 full。`progressive` 的 focused 只运行 finding 已登记的正式回归测试。终审前相邻测试仍按批次聚合。轮末复用条件见 `references/phase-playbooks.md` §5.2。风险不明按高风险处理。每个修复仍须先证明 RED，提交前通过适用的代码质量门禁。混合仓库在 baseline 按文件后缀配置相邻命令。主代理按轮及终审 attempt 分别检查 `adjacent-plan`，用 `run-adjacent` 分组实跑并按日志登记，见阶段手册 §5.3。
 
 - 主代理及所有子代理从第一次测试或质量检查起，统一用 `reviewctl run-logged` 写入分配的独立日志。终端截断时查同一次运行的日志和计数，仍在执行就续等原会话。格式见 `references/evidence-structure.md` 的“实跑日志”。主代理核对原始输出、commit/tree、计数和风险判断，再用 `reviewctl` 登记。
 - 默认串行。并行需用户明确授权并隔离 worktree。baseline 开启 `bounded` 后，可在各自分支并行实现和预检，再按 finding 依次集成、提交和独立验证。候选提升条件见阶段手册 §3.0。
@@ -68,7 +68,7 @@ description: 当用户要求对已完成的 MVP 进行评审、查找并修复�
 - **adjudication**：复现必须由未提出该候选的独立代理执行，并写入 `replay-review.md`；提出者不能单独决定自己的 finding；P0/P1、权限/数据完整性/公开 API 或证据异常项，主代理必须检查证据，必要时再委派第二个独立审查。
 - **必须挑战**：所有拟 accepted 的 P0/P1，以及复现结果矛盾或不寻常的证据。无法挑战必须范围项时，必须获得用户明确授权并留痕。
 - **repair**：一个实现代理只处理一个 finding；必须按 TDD 先 RED 后 GREEN；一个 finding 一个提交；进入修复用 `advance --to repair --finding ID`。当前项终结后仍在 `repair` 时，用 `next-finding --finding ID` 切换。
-- **verification**：验证代理不能是实现者；复现证据必须包含 tested commit、tree hash 和测试文件 SHA-256。P0/P1、高风险或复现哈希无法核对时，验证代理必须在修复前 commit 的独立 worktree 重放原始反例；其余可信证据可跳过修复前重放，但仍需运行修复后的反例和 §1 规定的回归范围。至少生成 2 个相邻测试（正常 + 边界）放入 `<root>/verifications/`，由主代理在轮末及终审前批测；发现缺陷时转为正式测试并登记 finding。无法生成时用 `--adjacent-reason` 说明；验证代理的 `blocked` 结论按 `inconclusive` 记录；失败登记及重验预算见阶段手册 §4。
+- **verification**：验证代理不能是实现者；复现证据必须包含 tested commit、tree hash 和测试文件 SHA-256。P0/P1、高风险或复现哈希无法核对时，验证代理必须在修复前 commit 的独立 worktree 重放原始反例；其余可信证据可跳过修复前重放。batched 普通风险 P2/P3 逐项重放修复后的反例并登记 `batch_pending`，同时至少生成 2 个相邻测试（正常 + 边界）；轮末相邻聚合和 full 都在同一 HEAD 通过后才升级 `pass`。其他模式按 §1 运行修复后的反例和规定的回归范围。相邻测试放入 `<root>/verifications/`，由主代理在轮末及终审前批测；发现缺陷时转为正式测试并登记 finding。无法生成时用 `--adjacent-reason` 说明；验证代理的 `blocked` 结论按 `inconclusive` 记录；失败登记及重验预算见阶段手册 §4。
 - **final_audit**：启动每次终审前，若全历史相邻计划非空，在当前 HEAD 完成聚合批测并记录 attempt、路径、哈希、精确命令、提交、tree、日志及计数；失败须按 finding 流程处理后重跑，终审后有新修复轮则重新聚合。已升级测试按阶段手册 §5.3 核对替代关系，保留原测试。审计代理不得参与过评审、复现、挑战、补强、实现或验证；第一阶段盲扫不得读取 `.review-evidence/` 历史内容；第一阶段保存后才发第二阶段材料；最多 3 次尝试。
 - **主代理兜底**：只有没有未参与该 finding 的独立代理可用（所有可用代理都提交过相关候选，或没有代理可用）且用户明确授权时，主代理才能亲自复现或验证；必须在 `adjudication.md` 标为高风险，并在最终报告单独披露。
 

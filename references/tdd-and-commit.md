@@ -33,18 +33,19 @@
 
 ## 测试范围分级
 
-按 `SKILL.md` §1 的表选择 GREEN 和验证门禁。focused 用于复现及修复后的反例；impacted 包含改动目标和传递反向依赖；fast 是 baseline 明确声明的普通风险快速套件。每次 full 保留完整 feature 矩阵、长测清单和原始尺度。
+按 `SKILL.md` §1 的表选择 GREEN 和验证门禁。focused 用于复现及 batched 普通 P2/P3 修复提交前的正式回归测试，也可用于 progressive 验证；impacted 包含改动目标和传递反向依赖；fast 是 baseline 明确声明的普通风险快速套件。focused 不能替代原始反例重放，也不能把相邻测试目录当作逐项验证。每次 full 保留完整 feature 矩阵、长测清单和原始尺度。
 
-- 提交前运行已声明的代码质量命令，记录 `quality_checks` 及 `fast_suite` 或 `full_suite`。核对测试前后 tree、运行位置、clean 状态、计数、日志与实际提交。fast 的缩放须保留关键断言，记录遗漏语义。机器证据格式见 `evidence-structure.md`。
+- 提交前运行已声明的代码质量命令，记录 `quality_checks` 及适用的 `focused_suite`、`fast_suite` 或 `full_suite`。核对测试前后 tree、运行位置、clean 状态、计数、日志与实际提交。batched finding 登记多个正式测试路径时，GREEN 按路径分别运行 focused 并保存 `path_runs` 回执，确认每条命令只选择一个路径、每条日志有运行回执且至少通过一个测试。fast 的缩放须保留关键断言，记录遗漏语义。机器证据格式见 `evidence-structure.md`。
 - **高风险触发 full**：构建/依赖清单（含锁文件、构建脚本和 workspace 配置）、公共 API、共享核心模块、认证/权限、数据 schema/迁移、并发/全局状态、feature flag、序列化、测试基础设施、调度/超时/重试、资源泄漏/长期稳定性，或改动跨多个 package、无法有把握判断影响范围。“测试基础设施”仅指影响多个测试的 harness、配置、fixture、helper 或测试运行器；在普通正式测试文件中新增一个用例不算。
 - 聚焦命令按项目原生选择器限定模块、包、目标或用例。用构建图核实反向依赖闭包，无法判断时按高风险处理。
+- 对依赖文件系统、数据库或服务端临时状态的测试，为每次运行使用隔离路径或框架支持的临时实例。不要让多个 attempt 复用 PID 派生的共享状态路径；遇到疑似陈旧状态时保留日志并用新隔离路径确认，不要清理归属不明的系统临时目录。
 
 ### 实现状态与 full 义务
 
 | implementation_status | 实现阶段 full | 验证阶段 |
 |---|---|---|
-| `fixed`（含 manual fixed） | default/full-everywhere 提交前 full；progressive 普通风险 P2/P3 提交前 fast，P0/P1/high 提交前 full | 复核 GREEN 证据；P0/P1、高风险或 full-everywhere 必须重跑 full |
-| `already_fixed` | 允许 `not_run` | 默认在当前 HEAD 重跑 full；普通风险 P2/P3 在 default/progressive 下，历史修复是已通过 full 的 baseline HEAD 的祖先且例外证据齐全时，可运行修复后反例和 impacted |
+| `fixed`（含 manual fixed） | default/full-everywhere 提交前 full；progressive 普通风险 P2/P3 提交前 fast；batched 普通风险 P2/P3 提交前 focused；P0/P1/high 提交前 full | 复核 GREEN 证据并重放反例；P0/P1、高风险或 full-everywhere 必须重跑 full；普通 batched finding 编写相邻测试并登记 `batch_pending`，回归在轮末聚合 |
+| `already_fixed` | 允许 `not_run` | 默认在当前 HEAD 重跑 full；普通风险 P2/P3 在 default/progressive 下，历史修复是已通过 full 的 baseline HEAD 的祖先且例外证据齐全时，可运行修复后反例和 impacted；batched 下仍须 full |
 | `prepared` | 允许 `not_run` | 不走 pass，按 `blocked_by_user_changes` 记录 |
 | `blocked` / `cannot_fix` | 允许 `not_run` | 不 pass，登记 unresolved |
 
@@ -88,13 +89,13 @@
 2. **GREEN**：实现满足验收断言的最小修复
    - 仅修改实现或存在契约错误的文档，保持测试断言不变。
    - 沿用项目现有抽象和错误处理，避免顺手升级依赖、重排格式或重写不相关模块
-   - 修复后按 baseline tiering mode 运行 GREEN：default/full-everywhere 必须运行 full；progressive 普通风险 P2/P3 运行 Fast test command，P0/P1 或 high 风险必须运行 full。
+   - 修复后按 baseline tiering mode 运行 GREEN：default/full-everywhere 必须运行 full；progressive 普通风险 P2/P3 运行 Fast test command；batched 普通风险 P2/P3 运行 Focused test command 且仅选择本 finding 的正式测试路径。P0/P1、high 风险、主代理复现或 manual finding 运行 full。
      - finding 正式回归测试必须通过
-     - progressive fast command 必须包含 baseline 声明的快速回归范围
+   - progressive fast command 必须包含 baseline 声明的快速回归范围；batched focused 命令须精准执行全部登记的正式测试路径，且至少有一个测试通过
    - 在 `implementation-result.md` 记录实际门禁命令、退出码、测试时的 tree hash 和日志路径；门禁失败不得提交。progressive 轮末门禁按阶段手册 §5.2 登记
    - 不要为了让测试通过而删除/放宽断言、吞掉错误、跳过权限检查或把真实调用改成无条件 mock
 
-3. **回归检查**：GREEN 门禁已覆盖其声明的测试范围；这里运行类型检查、lint、构建和适用的安全扫描
+3. **回归检查**：GREEN 门禁已覆盖其声明的测试范围；batched 普通 finding 的 full 留给轮末对最终 HEAD 统一执行。这里运行类型检查、lint、构建和适用的安全扫描
    - 高风险变更在验证阶段按“测试范围分级”重跑 full
    - 记录跳过项、失败项和环境限制，不把未执行写成通过
    - 核对 fast 实际覆盖的回归用例，未覆盖的正式测试由轮末 full 检查。

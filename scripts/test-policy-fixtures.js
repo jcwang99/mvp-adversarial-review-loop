@@ -89,6 +89,7 @@ function appendReport(project, filename, heading, object) {
 function writeGreenEvidence(project, evidenceDir, treeHash) {
   appendReport(project, evidenceDir + '/implementation-result.md', 'Reviewctl GREEN Evidence', {
     full_suite: fullSuite(project, evidenceDir, treeHash),
+    risk_assessment: 'normal',
     quality_checks: {
       status: 'not_applicable',
       command: 'not_applicable: no formatter or linter applies to synthetic fixture',
@@ -100,7 +101,8 @@ function writeGreenEvidence(project, evidenceDir, treeHash) {
 function writeVerificationEvidence(project, evidenceDir, finding, risk = 'normal') {
   const head = git(project, ['rev-parse', 'HEAD']);
   const headTree = git(project, ['rev-parse', 'HEAD^{tree}']);
-  const fullRequired = ['P0', 'P1'].includes(finding.severity) || risk === 'high' || finding.implementation_status === 'already_fixed';
+  const fullRequired = ['P0', 'P1'].includes(finding.severity) || risk === 'high' || finding.manual === true ||
+    finding.implementation_status === 'already_fixed';
   const scope = fullRequired ? 'full' : 'impacted';
   const log = evidenceDir + (fullRequired ? '/verification-full.log' : '/verification-impacted.log');
   const regression = {
@@ -148,4 +150,4 @@ function writeAuditEvidence(project, dir, status = "pass", issues = 0) {
   appendReport(project, dir + "/targeted-review.md", "Reviewctl Audit Evidence", { full_suite: suite });
 }
 
-module.exports = { fullSuite, appendReport, writeAuditEvidence, writeBaseline, writeGreenEvidence, writeVerificationEvidence, git };
+module.exports = { write, fullSuite, appendReport, writeAuditEvidence, writeBaseline, writeGreenEvidence, writeVerificationEvidence, git };

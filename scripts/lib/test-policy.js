@@ -4,9 +4,16 @@ const crypto = require("node:crypto");
 const { execFileSync } = require("node:child_process");
 
 const { EVIDENCE, gitHead } = require("./state");
-const { DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, projectClean, validateAdjacentPaths, checkAdjacentFiles } = require("./test-layout");
+const { DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, projectClean, validateAdjacentPaths, checkAdjacentFiles, isFormalTestFile } = require("./test-layout");
 const { gitFileMatchesHead } = require("./staged-baseline");
 const { parseAdjacentRunners, adjacentGroups, expandAdjacentCommand } = require("./adjacent-plan");
+
+const ROUND_FULL_TIERS = new Set(["progressive", "batched"]);
+
+function usesRoundFullGate(policyOrMode) {
+  const mode = typeof policyOrMode === "string" ? policyOrMode : policyOrMode?.tieringMode;
+  return ROUND_FULL_TIERS.has(mode);
+}
 
 function section(markdown, title) {
   const lines = String(markdown).replace(/\r/g, "").split("\n");
@@ -89,8 +96,8 @@ function parseBaselinePolicy(project) {
     skipped: baselineTestValues[3],
   };
   policy.expectedTestCount = policy.baselineTestCounts.total;
-  if (!["default", "full-everywhere", "progressive"].includes(policy.tieringMode)) {
-    errors.push("baseline.md 的 Tiering mode 必须是 default、full-everywhere 或 progressive");
+  if (!["default", "full-everywhere", "progressive", "batched"].includes(policy.tieringMode)) {
+    errors.push("baseline.md 的 Tiering mode 必须是 default、batched、progressive 或 full-everywhere");
   }
   if (policy.baselineResult !== "pass") {
     errors.push("baseline full result 必须为 pass 才能进入 review");
@@ -176,23 +183,42 @@ function parseBaselinePolicy(project) {
   if (/\|\|\s*true|--passWithNoTests/i.test(policy.fullCommand)) {
     errors.push("baseline Full test command 不得吞掉失败或允许零测试通过");
   }
-  if (policy.tieringMode === "progressive") {
-    if (missingCommand(policy.fastCommand)) {
-      errors.push("progressive 模式必须填写有效的 Fast test command");
-    } else if (policy.fastCommand.trim() === policy.fullCommand.trim() || /\|\|\s*true|--passWithNoTests/i.test(policy.fastCommand)) {
-      errors.push("Fast test command 必须与 Full test command 不同，且不得吞掉失败或允许零测试通过");
+  if (usesRoundFullGate(policy)) {
+    // A progressive project may keep a legacy focused command without a selector.
+    // It remains unavailable for focused evidence and falls back to impacted.
+    if (policy.focusedCommand && /\{/.test(policy.focusedCommand)) {
+      const placeholders = policy.focusedCommand.match(/\{[^{}]*\}/g) || [];
+      if (missingCommand(policy.focusedCommand) || placeholders.length !== 1 || !/\S[ \t]+\{test_(?:paths|stems)\}$/.test(policy.focusedCommand) ||
+          policy.focusedCommand === policy.fullCommand || /[|;&<>`*?%$!()[\]'"\0\r\n]|(?:^|\s)#|--passWithNoTests/i.test(policy.focusedCommand) ||
+          policy.focusedCommand.replace(/\\/g, "/").toLowerCase().includes(policy.layout.root.toLowerCase() + "/verifications")) {
+        errors.push("Focused test command 必须独立配置，以唯一的 {test_paths} 或 {test_stems} 结尾，且不得扫描目录或吞掉失败");
+      }
     }
-    if (!["none", "reduced-data", "accelerated-time", "virtual-clock", "tmpfs", "mixed"].includes(policy.fastProfile)) {
-      errors.push("progressive 模式必须填写有效的 Fast test profile");
-    }
-    if (!policy.longRunningPolicy || /\[|\]|TODO/i.test(policy.longRunningPolicy)) {
-      errors.push("progressive 模式必须填写 Long-running test policy");
-    }
-    if (!policy.scalingEvidence || /\[|\]|TODO/i.test(policy.scalingEvidence)) {
-      errors.push("progressive 模式必须填写 Time/volume scaling evidence");
-    }
-    if (policy.fastProfile !== "none" && (!policy.fastProfileSemantics || /\[|\]|TODO|not_applicable/i.test(policy.fastProfileSemantics))) {
-      errors.push("缩放 fast profile 必须填写 Fast profile semantics，说明保留契约和未覆盖语义");
+    if (policy.tieringMode === "progressive") {
+      if (missingCommand(policy.fastCommand)) {
+        errors.push("progressive 模式必须填写有效的 Fast test command");
+      } else if (policy.fastCommand.trim() === policy.fullCommand.trim() || /\|\|\s*true|--passWithNoTests/i.test(policy.fastCommand)) {
+        errors.push("Fast test command 必须与 Full test command 不同，且不得吞掉失败或允许零测试通过");
+      }
+      if (!["none", "reduced-data", "accelerated-time", "virtual-clock", "tmpfs", "mixed"].includes(policy.fastProfile)) {
+        errors.push("progressive 模式必须填写有效的 Fast test profile");
+      }
+      if (!policy.longRunningPolicy || /\[|\]|TODO/i.test(policy.longRunningPolicy)) {
+        errors.push("progressive 模式必须填写 Long-running test policy");
+      }
+      if (!policy.scalingEvidence || /\[|\]|TODO/i.test(policy.scalingEvidence)) {
+        errors.push("progressive 模式必须填写 Time/volume scaling evidence");
+      }
+      if (policy.fastProfile !== "none" && (!policy.fastProfileSemantics || /\[|\]|TODO|not_applicable/i.test(policy.fastProfileSemantics))) {
+        errors.push("缩放 fast profile 必须填写 Fast profile semantics，说明保留契约和未覆盖语义");
+      }
+    } else {
+      const placeholders = String(policy.focusedCommand || "").match(/\{[^{}]*\}/g) || [];
+      if (missingCommand(policy.focusedCommand) || placeholders.length !== 1 || !/\S[ \t]+\{test_(?:paths|stems)\}$/.test(policy.focusedCommand) ||
+          policy.focusedCommand === policy.fullCommand || /[|;&<>`*?%$!()[\]'"\0\r\n]|(?:^|\s)#|--passWithNoTests/i.test(policy.focusedCommand) ||
+          policy.focusedCommand.replace(/\\/g, "/").toLowerCase().includes(policy.layout.root.toLowerCase() + "/verifications")) {
+        errors.push("batched 模式必须配置以唯一 {test_paths} 或 {test_stems} 结尾的安全 Focused test command");
+      }
     }
   }
   policy.adjacentRunners = parseAdjacentRunners(scope, policy, errors);
@@ -213,7 +239,8 @@ function isAdjacentReportName(file) {
 }
 
 function batchRuns(batch) {
-  if (batch.status === "blocked") return [];
+  if (batch.status === "blocked" || (batch.status === "inconclusive" && !Array.isArray(batch.runs) &&
+      !["command", "log", "exit_status", "test_count", "failed_count"].some(key => key in batch))) return [];
   return Array.isArray(batch.runs) ? batch.runs : [batch];
 }
 
@@ -227,6 +254,12 @@ function validateBatchResult(batch, paths, state, errors) {
     if (["command", "log", "log_sha256", "test_count", "failed_count", "exit_status", "runs", "failures", "batch_id"].some(k => k in batch)) {
       errors.push("blocked 只登记阻塞原因和批测范围，不能声称已有运行结果");
     }
+    return;
+  }
+  if (batch.status === "inconclusive" && batch.runs === undefined &&
+      !["command", "log", "exit_status", "test_count", "failed_count"].some(key => key in batch)) {
+    if (typeof batch.reason !== "string" || !batch.reason.trim()) errors.push("未运行的 inconclusive 批测必须提供 --reason");
+    if (batch.failures?.length) errors.push("未运行的 inconclusive 批测不能登记失败 finding");
     return;
   }
   if (batch.runs !== undefined) {
@@ -514,6 +547,14 @@ function sameRunLog(project, first, second) {
   return !!id && id === runId(project, second);
 }
 
+function focusedSuiteLogs(focusedSuite) {
+  const logs = [focusedSuite?.log];
+  if (Array.isArray(focusedSuite?.path_runs)) {
+    for (const pathRun of focusedSuite.path_runs) logs.push(pathRun?.log);
+  }
+  return logs.filter(log => typeof log === "string" && log.trim());
+}
+
 // Inspect only registered reports. An agent can copy a run to the expected
 // destination, so compare the runner ID as well as path aliases.
 function* findingLogs(project, data, { pendingFix, pendingAttempt } = {}) {
@@ -527,6 +568,7 @@ function* findingLogs(project, data, { pendingFix, pendingAttempt } = {}) {
       const green = report("implementation-result.md", "Reviewctl GREEN Evidence");
       yield green?.full_suite?.log;
       yield green?.fast_suite?.log;
+      for (const log of focusedSuiteLogs(green?.focused_suite)) yield log;
       if (green?.quality_checks?.status === "pass") yield green.quality_checks.log;
     }
     const attempts = item.verification_attempts || 0;
@@ -534,12 +576,18 @@ function* findingLogs(project, data, { pendingFix, pendingAttempt } = {}) {
       const name = n > attempts ? "verification-result.md" : `verification-attempt-${n}.md`;
       const attempt = report(name, "Reviewctl Verification Evidence");
       // A blocked attempt may have no log. Full runs name the same log twice.
-      for (const log of new Set([attempt?.regression?.log, attempt?.full_test_suite?.log])) {
+      for (const log of new Set([
+        attempt?.regression?.log,
+        attempt?.full_test_suite?.log,
+        attempt?.counterexample_replay?.log,
+      ])) {
         if (typeof log === "string" && log.trim()) yield log;
       }
     }
     if (item.verification === "pass") {
-      yield report("verification-result.md", "Reviewctl Verification Evidence")?.regression?.log;
+      const verification = report("verification-result.md", "Reviewctl Verification Evidence");
+      yield verification?.regression?.log;
+      yield verification?.counterexample_replay?.log;
     }
   }
 }
@@ -564,7 +612,7 @@ function hasRunMarkers(logPath, command, exitStatus, commandKey = "COMMAND", opt
   return matchesLogMarkers(fs.readFileSync(logPath, "utf8"), commandKey, command, `EXIT_CODE=${exitStatus}`, options);
 }
 
-function matchesLogMarkers(log, commandKey, command, exitLine, { candidate = false, batchId = null } = {}) {
+function matchesLogMarkers(log, commandKey, command, exitLine, { candidate = false, batchId = null, requireRunner = false } = {}) {
   const lines = log.split(/\r?\n/);
   const expected = `${commandKey}=${command}`;
   const marker = lines.findIndex((line) => /^REVIEWCTL_(?:BEGIN|END)=/.test(line));
@@ -578,7 +626,7 @@ function matchesLogMarkers(log, commandKey, command, exitLine, { candidate = fal
     return lines.at(-3) === exitLine && lines.at(-2) === `REVIEWCTL_END=${id}` && lines.at(-1) === "";
   }
 
-  if (candidate || batchId) return false;
+  if (candidate || batchId || requireRunner) return false;
   // Unmarked historical and manual logs require unique, exact markers.
   const commandMarker = commandKey === "QUALITY_COMMAND" ? /^\s*QUALITY_COMMAND\s*=/ : /^\s*COMMAND\s*=/;
   const commands = lines.filter((line) => commandMarker.test(line));
@@ -806,8 +854,383 @@ function validateTestedCommit(git, testedCommit, expectedTree, label, errors, fa
   }
 }
 
+function gitHasRegularFileAtCommit(project, commit, filename) {
+  try {
+    const output = execFileSync("git", ["--literal-pathspecs", "ls-tree", "-r", "-z", commit, "--", filename], {
+      cwd: project, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    });
+    return output.split("\0").some(record => {
+      const match = /^(100644|100755) blob [0-9a-f]+\t(.+)$/i.exec(record);
+      return Boolean(match && match[2] === filename);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function hasRegularWorkingTest(project, filename) {
+  const parts = filename.split("/");
+  let current = project;
+  try {
+    for (const part of parts.slice(0, -1)) {
+      current = path.join(current, part);
+      const stat = fs.lstatSync(current);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    }
+    const file = path.join(current, parts.at(-1));
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && !stat.isSymbolicLink() && gitFileMatchesHead(project, filename);
+  } catch {
+    return false;
+  }
+}
+
+function expandFocusedCommand(template, paths, errors) {
+  const placeholders = String(template || "").match(/\{[^{}]*\}/g) || [];
+  if (placeholders.length !== 1 || !/\S[ \t]+\{test_(?:paths|stems)\}$/.test(String(template || ""))) {
+    errors.push("focused 验证要求 baseline Focused test command 以唯一的 {test_paths} 或 {test_stems} 结尾");
+    return null;
+  }
+  const placeholder = placeholders[0];
+  const selectors = paths.map(value => placeholder === "{test_stems}" ? path.posix.parse(value).name : value);
+  if (selectors.some(value => !value || value.startsWith("-") || /[|;&<>`*?%$!()[\]{}'"\0\r\n]/u.test(value))) {
+    errors.push("focused 测试选择器为空、以 - 开头或含有命令解释字符");
+    return null;
+  }
+  const selectorKeys = selectors.map(value => process.platform === "win32" ? value.toLowerCase() : value);
+  if (new Set(selectorKeys).size !== selectorKeys.length) {
+    errors.push("focused {test_stems} 选择器发生重名冲突，请使用 {test_paths} 精确选择路径");
+    return null;
+  }
+  return template.replace(placeholder, selectors.map(value => JSON.stringify(value)).join(" "));
+}
+
+function validateBatchPendingEvidence(project, finding, filename, {
+  round = finding.adjacent_round,
+  adjacentTests = finding.adjacent_tests || [],
+  verifiedBy = finding.verified_by,
+  historical = false,
+  requireRunner = !historical,
+  baseline = parseBaselinePolicy(project),
+} = {}) {
+  const errors = [...baseline.errors];
+  if (!baseline.policy) return errors;
+  if (baseline.policy.tieringMode !== "batched") errors.push("batch_pending 只适用于 batched 模式");
+  if (!['P2', 'P3'].includes(finding.severity) || finding.manual === true || finding.reproduced_by === "main-agent" ||
+      verifiedBy !== "agent" || finding.implementation_status !== "fixed") {
+    errors.push("batch_pending 只适用于独立验证的普通风险 P2/P3 fixed 自动化 finding");
+  }
+  if (!Array.isArray(adjacentTests) || adjacentTests.length < 2) errors.push("batch_pending 必须提供至少 2 个相邻测试");
+  if (!fs.existsSync(filename)) return [...errors, "缺少 verification-result.md"];
+  const parsed = parseJsonSection(fs.readFileSync(filename, "utf8"), "Reviewctl Verification Evidence", "batch_pending evidence");
+  errors.push(...parsed.errors);
+  const evidence = parsed.value;
+  if (!evidence) return errors;
+  if (evidence.schema_version !== 1) errors.push("batch_pending evidence schema_version 必须为 1");
+  if (evidence.verdict !== "batch_pending") errors.push("batch_pending evidence verdict 必须为 batch_pending");
+  if (evidence.regression !== undefined || evidence.full_test_suite !== undefined) {
+    errors.push("batch_pending evidence 不能伪造逐项 regression 或 full suite 运行");
+  }
+  if (evidence.risk_assessment !== "normal") errors.push("batch_pending 只允许 risk_assessment=normal");
+  const implementationPath = path.join(path.dirname(filename), "implementation-result.md");
+  let greenTree = null;
+  try {
+    if (finding.commit) greenTree = gitTree(project, finding.commit);
+  } catch (error) {
+    errors.push(`batch_pending 无法读取修复提交的 GREEN tree：${error.message}`);
+  }
+  const implementation = parseImplementationEvidence(project, implementationPath, greenTree, {
+    finding,
+    baseline,
+    requireRunner,
+  });
+  errors.push(...implementation.errors.map(error => `batch_pending GREEN evidence：${error}`));
+  if (implementation.evidence?.risk_assessment !== "normal") errors.push("batch_pending 要求 GREEN risk_assessment=normal");
+  if (implementation.focusedRun?.status !== "pass") errors.push("batch_pending 要求 finding 正式测试的 GREEN focused_suite 通过");
+  if (evidence.implementation_full_suite_status !== "not_run" || evidence.implementation_focused_suite_status !== "pass") {
+    errors.push("batch_pending 必须记录 implementation_full_suite_status=not_run 和 implementation_focused_suite_status=pass");
+  }
+  const batch = evidence.batch_pending;
+  if (!batch || typeof batch !== "object" || Array.isArray(batch)) {
+    errors.push("batch_pending evidence 缺少 batch_pending 对象");
+    return errors;
+  }
+  if (batch.round !== round || !Number.isInteger(round) || batch.implementation_commit !== finding.commit) {
+    errors.push("batch_pending evidence 必须绑定当前轮次和 finding 修复提交");
+  }
+  if (!Array.isArray(batch.adjacent_tests) || JSON.stringify([...batch.adjacent_tests].sort()) !==
+      JSON.stringify([...(adjacentTests || [])].sort())) {
+    errors.push("batch_pending evidence adjacent_tests 必须与登记路径完全一致");
+  }
+  const replay = evidence.counterexample_replay;
+  if (!replay || typeof replay !== "object" || Array.isArray(replay)) {
+    errors.push("batch_pending evidence 缺少 counterexample_replay 实跑证据");
+    return errors;
+  }
+  const replayFile = path.join(path.dirname(filename), "replay-review.md");
+  const original = fs.existsSync(replayFile)
+    ? parseJsonSection(fs.readFileSync(replayFile, "utf8"), "Reviewctl Replay Evidence", "replay evidence").value
+    : null;
+  if (replay.status !== "pass" || replay.exit_status !== 0 || typeof replay.command !== "string" || !replay.command.trim()) {
+    errors.push("counterexample_replay 必须记录 pass、精确命令和 exit_status=0");
+  }
+  const expectedPath = original?.test_path;
+  if (!expectedPath || replay.test_path !== expectedPath) errors.push("counterexample_replay 必须重放 replay-review.md 登记的同一复现文件");
+  if (original?.command && replay.command !== original.command) errors.push("counterexample_replay.command 必须与 replay-review.md 登记的复现命令一致");
+  if (original?.test_sha256 && replay.test_sha256 !== original.test_sha256) errors.push("counterexample_replay.test_sha256 必须与 replay-review.md 登记的哈希一致");
+  const reproduction = path.resolve(project, String(replay.test_path || ""));
+  const evidenceDir = path.resolve(path.dirname(filename));
+  const relativeReproduction = path.relative(path.resolve(project), reproduction);
+  let stat = null;
+  try {
+    stat = fs.lstatSync(reproduction, { throwIfNoEntry: false });
+  } catch {
+    // Evidence paths are untrusted input. Invalid paths such as NUL-containing
+    // strings should become validation errors instead of aborting the report.
+  }
+  if (relativeReproduction === ".." || relativeReproduction.startsWith(`..${path.sep}`) || path.isAbsolute(relativeReproduction) ||
+      path.dirname(reproduction) !== evidenceDir || !/^reproduce\..+$/i.test(path.basename(reproduction)) ||
+      !stat?.isFile() || stat.isSymbolicLink()) {
+    errors.push("counterexample_replay.test_path 必须是本 finding 的 reproduce.* 普通文件");
+  } else if (!/^[a-f0-9]{64}$/i.test(replay.test_sha256 || "") || sha256File(reproduction) !== replay.test_sha256) {
+    errors.push("counterexample_replay.test_sha256 与复现文件内容不匹配");
+  }
+  const git = baseline.git ?? commitChecks(project);
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(replay.tested_commit || "") || !git.inHistory(replay.tested_commit)) {
+    errors.push("counterexample_replay.tested_commit 无效或不在当前 HEAD 历史中");
+  } else {
+    const tree = git.tree(replay.tested_commit);
+    if (tree !== replay.tree_hash_before || tree !== replay.tree_hash_after) errors.push("counterexample_replay tree hash 必须稳定并匹配 tested_commit");
+    if (finding.commit && !gitCommitIsAncestor(project, finding.commit, replay.tested_commit)) errors.push("counterexample_replay tested_commit 必须包含 finding 修复提交");
+    if (!historical && replay.tested_commit !== gitHead(project)) errors.push("counterexample_replay 必须在登记时当前 HEAD 重放");
+  }
+  const counts = replay.test_counts;
+  if (!counts || !["total", "passed", "failed", "skipped"].every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) ||
+      counts.passed < 1 || counts.failed !== 0 || counts.passed + counts.failed + counts.skipped !== counts.total) {
+    errors.push("counterexample_replay test_counts 必须至少通过一个测试且零失败");
+  }
+  const log = resolveEvidencePath(project, replay.log, errors, "counterexample replay log");
+  if (log && !hasRunMarkers(log, replay.command, 0, "COMMAND", { requireRunner })) {
+    errors.push("counterexample replay log 必须包含 run-logged 回执、精确命令和 EXIT_CODE=0");
+  }
+  return errors;
+}
+
+function batchResolutionReceipt(project, finding, state, round) {
+  const entry = state.rounds.find(item => item.round === round);
+  const full = entry?.regression_gate;
+  const adjacent = entry?.adjacent_batch;
+  if (!full || full.status !== "pass" || !adjacent || adjacent.status !== "pass") return null;
+  if (!full.run || full.tested_commit !== adjacent.tested_commit || full.tree_hash !== adjacent.tree_hash ||
+      full.tested_commit !== gitHead(project)) return null;
+  const adjacentReport = adjacentReportPath(project, round);
+  const verificationReport = path.join(project, finding.evidence_dir, "verification-result.md");
+  const implementationReport = path.join(project, finding.evidence_dir, "implementation-result.md");
+  return {
+    round,
+    tested_commit: full.tested_commit,
+    tree_hash: full.tree_hash,
+    adjacent_tests: [...(finding.adjacent_tests || [])].sort(),
+    adjacent_test_paths: [...(adjacent.test_paths || [])].sort(),
+    adjacent_log_sha256: adjacent.log_sha256,
+    full_log_sha256: full.log_sha256,
+    adjacent_report_sha256: fs.existsSync(adjacentReport) ? sha256File(adjacentReport) : null,
+    verification_report_sha256: fs.existsSync(verificationReport) ? sha256File(verificationReport) : null,
+    implementation_report_sha256: fs.existsSync(implementationReport) ? sha256File(implementationReport) : null,
+  };
+}
+
+function batchGatesReady(full, adjacent, currentHead, currentTree) {
+  return Boolean(full?.status === "pass" && adjacent?.status === "pass" && full.run &&
+    full.tested_commit === currentHead && adjacent.tested_commit === currentHead &&
+    full.tested_commit === adjacent.tested_commit && full.tree_hash === adjacent.tree_hash &&
+    full.tree_hash === currentTree);
+}
+
+function validateBatchResolution(project, finding, state, { baseline = parseBaselinePolicy(project) } = {}) {
+  const errors = [];
+  const receipt = finding.batch_resolution;
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return ["batch_pending finding 升级 pass 时缺少 batch_resolution receipt"];
+  const entry = state.rounds.find(item => item.round === receipt.round);
+  if (!entry || receipt.round !== finding.adjacent_round) {
+    errors.push(`${finding.id}: batch_resolution 必须对应 finding 原始相邻批测轮次`);
+  }
+  if (!finding.commit || !gitCommitIsAncestor(project, finding.commit, receipt.tested_commit)) {
+    errors.push(`${finding.id}: batch_resolution tested_commit 必须包含该 finding 的修复提交`);
+  }
+
+  // Re-entry can replace live gates after a new repair. A resolution receipt
+  // remains bound to the full gate that originally promoted this finding.
+  const fullCandidates = entry
+    ? [entry.regression_gate, ...(Array.isArray(entry.regression_gate_attempts) ? entry.regression_gate_attempts : [])]
+    : [];
+  const full = fullCandidates.find(gate => gate?.status === "pass" && gate.run &&
+    gate.tested_commit === receipt.tested_commit && gate.tree_hash === receipt.tree_hash &&
+    gate.log_sha256 === receipt.full_log_sha256);
+  if (!full) {
+    errors.push(`${finding.id}: batch_resolution 找不到匹配的轮末 full gate 历史记录`);
+  } else {
+    const fullErrors = [];
+    validateRoundRegression(project, { ...entry, regression_gate: full }, fullErrors, { requireCurrentHead: false, baseline });
+    errors.push(...fullErrors.map(error => `${finding.id}: batch_resolution full gate：${error}`));
+  }
+
+  // Retries replace the live adjacent report. Locate the report by its receipt
+  // hash in the current file or in the numbered archives.
+  let adjacent = null;
+  let adjacentReport = null;
+  if (entry && /^[a-f0-9]{64}$/i.test(receipt.adjacent_report_sha256 || "")) {
+    const report = adjacentReportPath(project, receipt.round);
+    const dir = path.dirname(report);
+    const candidates = [report];
+    if (fs.existsSync(dir)) {
+      for (const name of fs.readdirSync(dir)) {
+        if (/^adjacent-batch-attempt-\d+\.md$/.test(name)) candidates.push(path.join(dir, name));
+      }
+    }
+    for (const filename of candidates) {
+      const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.isSymbolicLink() || sha256File(filename) !== receipt.adjacent_report_sha256) continue;
+      const parsed = parseJsonSection(fs.readFileSync(filename, "utf8"), "Reviewctl Adjacent Batch Evidence", filename);
+      errors.push(...parsed.errors.map(error => `${finding.id}: batch_resolution adjacent report：${error}`));
+      if (parsed.value) {
+        adjacent = parsed.value;
+        adjacentReport = filename;
+        break;
+      }
+    }
+  }
+  if (!adjacent || !adjacentReport || adjacent.status !== "pass" ||
+      adjacent.tested_commit !== receipt.tested_commit || adjacent.tree_hash !== receipt.tree_hash ||
+      adjacent.log_sha256 !== receipt.adjacent_log_sha256) {
+    errors.push(`${finding.id}: batch_resolution 找不到匹配的 adjacent gate 报告或其提交、tree、日志哈希不一致`);
+  } else if (baseline.policy) {
+    const paths = Array.isArray(receipt.adjacent_test_paths) ? receipt.adjacent_test_paths : [];
+    const reportPaths = Array.isArray(adjacent.test_paths) ? adjacent.test_paths : [];
+    const findingPaths = Array.isArray(receipt.adjacent_tests) ? receipt.adjacent_tests : [];
+    if (!paths.length || !Array.isArray(adjacent.test_paths) ||
+        JSON.stringify([...reportPaths].sort()) !== JSON.stringify([...paths].sort())) {
+      errors.push(`${finding.id}: batch_resolution adjacent report 测试路径与轮级 receipt 不一致`);
+    }
+    if (findingPaths.some(file => !paths.includes(file))) {
+      errors.push(`${finding.id}: batch_resolution finding 相邻测试不属于轮级聚合`);
+    }
+    const gateErrors = [];
+    validateBatchFiles(project, state, baseline.policy, paths, adjacent, `round ${receipt.round} batch_resolution adjacent`, gateErrors);
+    validateTestedCommit(commitChecks(project), adjacent.tested_commit, adjacent.tree_hash,
+      `round ${receipt.round} batch_resolution adjacent`, gateErrors);
+    validateBatchResult(adjacent, paths, state, gateErrors);
+    gateErrors.push(...validateAdjacentLog(project, adjacent, state, receipt.round));
+    errors.push(...gateErrors.map(error => `${finding.id}: batch_resolution adjacent gate：${error}`));
+  }
+  const findingAdjacentTests = Array.isArray(finding.adjacent_tests) ? finding.adjacent_tests : [];
+  if (!Array.isArray(receipt.adjacent_tests) ||
+      receipt.adjacent_tests.join("\n") !== [...findingAdjacentTests].sort().join("\n")) {
+    errors.push(`${finding.id}: batch_resolution adjacent_tests 与 finding 不一致`);
+  }
+  const verificationReport = path.join(project, finding.evidence_dir, "verification-result.md");
+  if (!fs.existsSync(verificationReport) || !/^[a-f0-9]{64}$/i.test(receipt.verification_report_sha256 || "") ||
+      receipt.verification_report_sha256 !== sha256File(verificationReport)) {
+    errors.push(`${finding.id}: batch_resolution verification report hash 不匹配`);
+  }
+  const hasImplementationReceipt = Object.prototype.hasOwnProperty.call(receipt, "implementation_report_sha256");
+  const implementationReport = path.join(project, finding.evidence_dir, "implementation-result.md");
+  if (hasImplementationReceipt && (!fs.existsSync(implementationReport) ||
+      !/^[a-f0-9]{64}$/i.test(receipt.implementation_report_sha256 || "") ||
+      receipt.implementation_report_sha256 !== sha256File(implementationReport))) {
+    errors.push(`${finding.id}: batch_resolution implementation report hash 不匹配`);
+  }
+  errors.push(...validateBatchPendingEvidence(project, finding, verificationReport, {
+    round: finding.adjacent_round, adjacentTests: finding.adjacent_tests || [], verifiedBy: finding.verified_by,
+    historical: true, requireRunner: hasImplementationReceipt, baseline,
+  }));
+  return errors;
+}
+
+function validateFocusedSuite(project, run, finding, policy, label, expectedTreeHash = null, { requireRunner = true } = {}) {
+  const errors = [];
+  if (!run || typeof run !== "object" || Array.isArray(run)) return [`${label} 缺少结构化 focused 测试证据`];
+  const expectedPaths = Array.isArray(finding?.test_files)
+    ? finding.test_files.map(value => String(value).replaceAll("\\", "/")).sort() : [];
+  if (Object.prototype.hasOwnProperty.call(run, "path_runs")) {
+    if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
+    if (!expectedPaths.length || !Array.isArray(run.test_paths) ||
+        JSON.stringify([...run.test_paths].sort()) !== JSON.stringify(expectedPaths) ||
+        run.test_paths.some(value => typeof value !== "string" || value !== value.replaceAll("\\", "/") || !isFormalTestFile(value, policy.layout))) {
+      errors.push(`${label} test_paths 必须且只能包含 finding 已登记的正式测试路径`);
+    }
+    if (!Array.isArray(run.path_runs)) {
+      errors.push(`${label} path_runs 必须为逐路径 focused 运行证据数组`);
+      return errors;
+    }
+    const aggregateKeys = new Set(["status", "test_paths", "path_runs"]);
+    for (const key of Object.keys(run)) {
+      if (!aggregateKeys.has(key)) errors.push(`${label} 多路径聚合对象不允许顶层字段 ${key}`);
+    }
+    if (run.path_runs.length !== expectedPaths.length) errors.push(`${label} path_runs 必须为每个登记路径提供且仅提供一条运行证据`);
+    const seen = new Set();
+    for (let index = 0; index < run.path_runs.length; index++) {
+      const pathRun = run.path_runs[index];
+      const onlyPath = Array.isArray(pathRun?.test_paths) && pathRun.test_paths.length === 1
+        ? pathRun.test_paths[0] : null;
+      if (!onlyPath) {
+        errors.push(`${label} path_runs[${index}] 必须且只能运行一个 test_path`);
+        continue;
+      }
+      if (seen.has(onlyPath)) errors.push(`${label} path_runs 不得重复测试路径：${onlyPath}`);
+      seen.add(onlyPath);
+      if (!expectedPaths.includes(onlyPath)) errors.push(`${label} path_runs 包含未登记测试路径：${onlyPath}`);
+      errors.push(...validateFocusedSuite(project, pathRun, { ...finding, test_files: [onlyPath] }, policy,
+        `${label} path_runs[${index}] (${onlyPath})`, expectedTreeHash, { requireRunner }));
+    }
+    if (JSON.stringify([...seen].sort()) !== JSON.stringify(expectedPaths)) {
+      errors.push(`${label} path_runs 路径必须与 finding.test_files 一一对应`);
+    }
+    return errors;
+  }
+  if (run.status !== "pass") errors.push(`${label} status 必须为 pass`);
+  if (run.exit_status !== 0) errors.push(`${label} exit_status 必须为数值 0`);
+  if (requireRunner && finding?.commit && run.tested_commit !== finding.commit) {
+    errors.push(`${label} tested_commit 必须与 finding 修复提交一致`);
+  }
+  const paths = run.test_paths;
+  if (!expectedPaths.length || !Array.isArray(paths) || JSON.stringify([...paths].sort()) !== JSON.stringify(expectedPaths) ||
+      paths.some(value => typeof value !== "string" || value !== value.replaceAll("\\", "/") || !isFormalTestFile(value, policy.layout))) {
+    errors.push(`${label} test_paths 必须且只能包含 finding 已登记的正式测试路径`);
+  } else {
+    if (paths.length > 1 && requireRunner) {
+      errors.push(`${label} 多路径 focused suite 必须用 path_runs 为每个正式测试路径提供独立运行回执`);
+    }
+    for (const file of paths) {
+      if (!finding.commit || !gitHasRegularFileAtCommit(project, finding.commit, file)) {
+        errors.push(`${label} test path 必须是修复提交中的普通测试文件：${file}`);
+      }
+      if (finding.commit === gitHead(project) && !hasRegularWorkingTest(project, file)) {
+        errors.push(`${label} test path 工作区内容必须与修复提交和 index 一致：${file}`);
+      }
+    }
+    const expanded = expandFocusedCommand(policy.focusedCommand, paths, errors);
+    if (expanded && run.command !== expanded) errors.push(`${label} command 必须与 baseline Focused test command 及 test_paths 展开结果一致`);
+  }
+  if (typeof run.command !== "string" || !run.command.trim() || /\|\|\s*true|--passWithNoTests/i.test(String(run.command || ""))) {
+    errors.push(`${label} command 无效、吞掉失败或允许零测试通过`);
+  }
+  validateRunWorkspace(run, label, expectedTreeHash, errors);
+  const counts = run.test_counts;
+  if (!counts || !["total", "passed", "failed", "skipped"].every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) ||
+      counts.passed < 1 || counts.failed !== 0 || counts.passed + counts.failed + counts.skipped !== counts.total) {
+    errors.push(`${label} test_counts 必须至少通过一个测试且零失败`);
+  }
+  const logPath = resolveEvidencePath(project, run.log, errors, `${label} log`);
+  if (logPath && !hasRunMarkers(logPath, run.command, 0, "COMMAND", { requireRunner })) {
+    errors.push(`${label} log 必须包含 run-logged 回执、精确命令和 EXIT_CODE=0`);
+  }
+  return errors;
+}
+
 function validateBatchPlan(policy, paths, batch, label, errors) {
-  if (batch.status === "blocked") return;
+  if (batch.status === "blocked" || (batch.status === "inconclusive" && !Array.isArray(batch.runs) &&
+      !["command", "log", "exit_status", "test_count", "failed_count"].some(key => key in batch))) return;
   // Historical single-command evidence predates the portable length limit.
   const groups = adjacentGroups(policy, paths, { chunk: batch.runs !== undefined });
   const runs = batchRuns(batch);
@@ -821,13 +1244,16 @@ function validateBatchPlan(policy, paths, batch, label, errors) {
 
 function validateBatchFiles(project, state, policy, paths, batch, label, errors) {
   const cleaned = state.current_phase === "report" || ["converged", "converged_with_manual_merge", "incomplete"].includes(state.overall_status);
+  const finalizedIncomplete = state.overall_status === "incomplete" &&
+    fs.existsSync(path.join(project, EVIDENCE, "final-report.md"));
   try {
     validateBatchPlan(policy, paths, batch, label, errors);
     checkAdjacentFiles(project, paths, policy?.layout, cleaned);
     for (const file of paths) {
       const absolute = path.resolve(project, file);
       const hash = batch.test_hashes?.[file];
-      if (!/^[0-9a-f]{64}$/i.test(hash) || (fs.existsSync(absolute) && sha256File(absolute) !== hash.toLowerCase())) {
+      if (!finalizedIncomplete && (!/^[0-9a-f]{64}$/i.test(hash) ||
+          (fs.existsSync(absolute) && sha256File(absolute) !== hash.toLowerCase()))) {
         errors.push(label + ": adjacent test hash 不匹配：" + file);
       }
     }
@@ -930,11 +1356,6 @@ function validateRoundRegression(project, round, errors, { requireCurrentHead = 
     if (gate.reused_from) {
       if (requireCurrentHead) {
         if (sha256File(path.join(project, EVIDENCE, "baseline.md")) !== gate.baseline_sha256) errors.push("baseline 已变更，必须重新运行 full");
-        try {
-          if (!projectClean(project, baseline.policy.layout)) errors.push("被评审项目有未提交改动，不能复用 full");
-        } catch (error) {
-          errors.push(error.message);
-        }
       }
     }
   } else if (gate.status === "fail") {
@@ -1012,7 +1433,11 @@ function validateFinalAdjacentBatch(project, state, data, errors, attempt = stat
   return paths;
 }
 
-function parseImplementationEvidence(project, filename, expectedTreeHash = null, { finding = null, baseline = parseBaselinePolicy(project) } = {}) {
+function parseImplementationEvidence(project, filename, expectedTreeHash = null, {
+  finding = null,
+  baseline = parseBaselinePolicy(project),
+  requireRunner = true,
+} = {}) {
   const errors = [];
   if (!fs.existsSync(filename)) return { run: null, policy: null, errors: ["缺少 implementation-result.md"] };
   errors.push(...baseline.errors);
@@ -1023,6 +1448,7 @@ function parseImplementationEvidence(project, filename, expectedTreeHash = null,
   const evidence = parsed.value;
   const run = evidence?.full_suite || null;
   const fastRun = evidence?.fast_suite || null;
+  const focusedRun = evidence?.focused_suite || null;
   const qualityRun = evidence?.quality_checks || null;
   errors.push(...validateQualityRun(project, qualityRun, baseline.policy, "GREEN quality evidence", expectedTreeHash));
   if (baseline.policy.tieringMode === "progressive") {
@@ -1032,14 +1458,30 @@ function parseImplementationEvidence(project, filename, expectedTreeHash = null,
     if (run) errors.push(...validateFullRun(project, run, baseline.policy, "GREEN full evidence", expectedTreeHash));
     else if (requireFull) errors.push("P0/P1 或高风险 finding 必须提供 GREEN full_suite");
     else errors.push(...validateFastRun(project, fastRun, baseline.policy, "GREEN fast evidence", expectedTreeHash));
+  } else if (baseline.policy.tieringMode === "batched") {
+    if (!["normal", "high"].includes(evidence?.risk_assessment)) errors.push("batched GREEN evidence 必须记录 risk_assessment=normal|high");
+    const requireFull = finding?.reproduced_by === "main-agent" || evidence?.risk_assessment === "high" ||
+      ["P0", "P1"].includes(finding?.severity) || finding?.manual === true;
+    if (requireFull) {
+      if (run) errors.push(...validateFullRun(project, run, baseline.policy, "GREEN full evidence", expectedTreeHash));
+      else errors.push("P0/P1、高风险、主代理复现或手工 finding 必须提供 GREEN full_suite");
+    } else {
+      if (run) errors.push("普通风险 batched finding 使用 focused_suite 验证 GREEN，full 留给轮末门禁");
+      errors.push(...validateFocusedSuite(project, focusedRun, finding, baseline.policy, "GREEN focused evidence", expectedTreeHash,
+        { requireRunner }));
+    }
+    if (evidence?.risk_assessment === "high" && !(typeof evidence.risk_reason === "string" && evidence.risk_reason.trim())) {
+      errors.push("batched high risk_assessment 必须填写 risk_reason");
+    }
   } else {
     if (run) errors.push(...validateFullRun(project, run, baseline.policy, "GREEN full evidence", expectedTreeHash));
     else errors.push("Reviewctl GREEN Evidence 缺少 full_suite 对象");
   }
-  if (sameRunLog(project, (run || fastRun)?.log, baseline.policy.baselineLog)) {
+  if ([run?.log, fastRun?.log, ...focusedSuiteLogs(focusedRun)]
+    .some(log => sameRunLog(project, log, baseline.policy.baselineLog))) {
     errors.push("GREEN 必须使用本次独立运行的日志，不能复用 baseline full");
   }
-  return { run, fastRun, qualityRun, evidence, policy: baseline.policy, errors };
+  return { run, fastRun, focusedRun, qualityRun, evidence, policy: baseline.policy, errors };
 }
 
 function validateVerificationEvidence(project, finding, config, filename, expectedHeadTree = null, { historical = false, baseline = parseBaselinePolicy(project) } = {}) {
@@ -1071,8 +1513,8 @@ function validateVerificationEvidence(project, finding, config, filename, expect
       errors.push("无法读取被验证 commit tree：" + error.message);
     }
   }
-  if (!regression || !["impacted", "full"].includes(regression.scope)) {
-    errors.push("regression.scope 必须是 impacted 或 full");
+  if (!regression || !["focused", "impacted", "full"].includes(regression.scope)) {
+    errors.push("regression.scope 必须是 focused、impacted 或 full");
   }
   if (!regression || regression.status !== "pass") errors.push("regression.status 必须为 pass");
   if (!regression || typeof regression.command !== "string" || !regression.command.trim()) {
@@ -1109,6 +1551,42 @@ function validateVerificationEvidence(project, finding, config, filename, expect
       }
       const regressionLog = resolveEvidencePath(project, regression.log, errors, "impacted regression log");
       if (regressionLog && !hasRunMarkers(regressionLog, baseline.policy.impactedCommand, 0)) errors.push("impacted regression log 的 COMMAND 与命令不符或缺少唯一的 EXIT_CODE=0");
+    }
+    if (regression.scope === "focused") {
+      const paths = regression.test_paths;
+      if (!Array.isArray(paths) || !paths.length || !paths.every(value => typeof value === "string" && value.trim()) ||
+          new Set(paths.map(value => process.platform === "win32" ? value.toLowerCase() : value)).size !== paths.length) {
+        errors.push("focused test_paths 必须是非空且无重复的相对路径列表");
+      } else {
+        const normalized = paths.map(value => value.replaceAll(String.fromCharCode(92), "/"));
+        const expected = Array.isArray(finding.test_files) ? [...finding.test_files].map(value => value.replaceAll(String.fromCharCode(92), "/")).sort() : [];
+        if (normalized.some((value, index) => value !== paths[index] || !isFormalTestFile(value, baseline.policy.layout)) ||
+            normalized.slice().sort().join("\n") !== expected.join("\n")) {
+          errors.push("focused test_paths 必须且只能包含 finding 已登记的正式回归测试相对路径");
+        }
+        for (const file of normalized) {
+          if (!gitHasRegularFileAtCommit(project, regression.tested_commit, file)) {
+            errors.push("focused test path 必须是 tested_commit 中已跟踪的普通测试文件：" + file);
+          }
+          if (!historical && regression.tested_commit === gitHead(project) && !hasRegularWorkingTest(project, file)) {
+            errors.push("focused test path 工作区内容必须与 tested_commit 和 index 一致：" + file);
+          }
+        }
+        const expanded = expandFocusedCommand(baseline.policy.focusedCommand, normalized, errors);
+        if (expanded && regression.command !== expanded) errors.push("focused regression.command 必须与 baseline Focused test command 及 test_paths 展开结果一致");
+      }
+      if (!isTreeHash(regression.tree_hash_before) || regression.tree_hash_before !== regression.tree_hash_after ||
+          regression.tree_hash_after.toLowerCase() !== String(expectedHeadTree || "").toLowerCase()) {
+        errors.push("focused regression tree hash 必须在测试前后稳定并匹配当前 HEAD");
+      }
+      validateTestedCommit(git, regression.tested_commit, expectedHeadTree, "focused regression", errors);
+      const counts = regression.test_counts;
+      if (!counts || !["total", "passed", "failed", "skipped"].every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) ||
+          counts.passed < 1 || counts.failed !== 0 || counts.passed + counts.failed + counts.skipped !== counts.total) {
+        errors.push("focused test_counts 无效或包含失败/零测试，须含 total/passed/failed/skipped");
+      }
+      const regressionLog = resolveEvidencePath(project, regression.log, errors, "focused regression log");
+      if (regressionLog && !hasRunMarkers(regressionLog, regression.command, 0)) errors.push("focused regression log 的 COMMAND 与命令不符或缺少唯一的 EXIT_CODE=0");
     }
     if (regression.scope === "full" && regression.command !== baseline.policy.fullCommand) {
       errors.push("full regression.command 必须与 baseline Full test command 一致");
@@ -1154,7 +1632,8 @@ function validateVerificationEvidence(project, finding, config, filename, expect
   }
 
   const mainVerification = finding.verified_by === "main-agent";
-  let highRisk = finding.reproduced_by === "main-agent" || mainVerification || evidence.risk_assessment === "high";
+  let verificationHighRisk = finding.manual === true || finding.reproduced_by === "main-agent" ||
+    mainVerification || evidence.risk_assessment === "high";
   if (finding.implementation_status === "fixed") {
     if (!finding.commit || finding.commit === "none") errors.push("fixed finding 缺少修复 commit，无法核对 GREEN tree");
     else {
@@ -1163,18 +1642,23 @@ function validateVerificationEvidence(project, finding, config, filename, expect
         const implementationPath = path.join(path.dirname(filename), "implementation-result.md");
         const impl = parseImplementationEvidence(project, implementationPath, fixTree, { finding, baseline });
         errors.push(...impl.errors);
-        if (sameRunLog(project, regression?.log, impl.run?.log) ||
-            sameRunLog(project, regression?.log, impl.fastRun?.log)) {
+        if ([impl.run?.log, impl.fastRun?.log, ...focusedSuiteLogs(impl.focusedRun)]
+          .some(log => sameRunLog(project, regression?.log, log))) {
           errors.push("verification 必须有独立运行的日志，不能引用实现者的 GREEN 日志");
         }
-        highRisk ||= impl.evidence?.risk_assessment === "high";
-        if (baseline.policy.tieringMode === "progressive" && !impl.run) {
+        const implementationHighRisk = finding.manual === true || finding.reproduced_by === "main-agent" ||
+          impl.evidence?.risk_assessment === "high";
+        verificationHighRisk ||= impl.evidence?.risk_assessment === "high";
+        const canDeferImplementationFull = ["progressive", "batched"].includes(baseline.policy.tieringMode) &&
+          ["P2", "P3"].includes(finding.severity) && !implementationHighRisk && !verificationHighRisk;
+        if (canDeferImplementationFull && !impl.run) {
           // The verifier may be assigned after commit. Pre-commit risks are checked by parseImplementationEvidence.
-          if (!["P2", "P3"].includes(finding.severity) || (highRisk && !mainVerification)) {
-            errors.push("只有普通风险 P2/P3 可延后 GREEN full 至轮末");
-          }
-          if (evidence.implementation_full_suite_status !== "not_run" || evidence.implementation_fast_suite_status !== "pass") {
-            errors.push("延后 GREEN full 时必须记录 implementation_full_suite_status=not_run 和 implementation_fast_suite_status=pass");
+          const greenStatus = baseline.policy.tieringMode === "batched"
+            ? evidence.implementation_focused_suite_status === "pass"
+            : evidence.implementation_fast_suite_status === "pass";
+          if (evidence.implementation_full_suite_status !== "not_run" || !greenStatus) {
+            const field = baseline.policy.tieringMode === "batched" ? "implementation_focused_suite_status" : "implementation_fast_suite_status";
+            errors.push(`延后 GREEN full 至轮末时必须记录 implementation_full_suite_status=not_run 和 ${field}=pass`);
           }
         } else if (evidence.implementation_full_suite_status !== "pass") errors.push("implementation_full_suite_status 必须为 pass");
       } catch (error) {
@@ -1183,18 +1667,32 @@ function validateVerificationEvidence(project, finding, config, filename, expect
     }
   }
 
-  const severityRequiresFull = ["P0", "P1"].includes(finding.severity) || highRisk;
-  const tieringRequiresFull = baseline.policy.tieringMode === "full-everywhere";
+  const severityRequiresFull = ["P0", "P1"].includes(finding.severity) || verificationHighRisk;
+  const tieringRequiresFull = baseline.policy.tieringMode === "full-everywhere" ||
+    (baseline.policy.tieringMode === "batched" && finding.implementation_status === "already_fixed");
+  if (mainVerification && regression?.scope !== "full") errors.push("主代理验证必须运行 full");
+  const canFocusVerification = ["progressive", "batched"].includes(baseline.policy.tieringMode) &&
+    ["P2", "P3"].includes(finding.severity) && evidence.risk_assessment === "normal" &&
+    !finding.manual && !verificationHighRisk && !mainVerification && finding.implementation_status === "fixed";
+  if (regression?.scope === "focused" &&
+      !canFocusVerification) {
+    errors.push("focused 仅适用于 progressive/batched 模式下由独立代理验证的普通风险 P2/P3 fixed 自动化 finding；手工、高风险或主代理验证须运行 full");
+  }
+  if (baseline.policy.tieringMode === "batched" && canFocusVerification && regression?.scope !== "focused") {
+    errors.push("batched 普通风险 fixed finding 必须运行其正式测试路径的 focused 回归；轮末 full 和相邻测试另行批测");
+  }
+
   if (finding.implementation_status === "already_fixed" && !verificationFull) {
     const fullRequired = severityRequiresFull || tieringRequiresFull;
+    const mainAgentFullRequired = fullRequired || mainVerification;
     const exception = evidence.already_fixed_baseline_exception;
     let validException = false;
     if (!fullRequired && exception && finding.commit && finding.commit !== "none" &&
         baseline.policy.baselineResult === "pass" && config?.baseline_head) {
       validException = gitCommitIsAncestor(project, finding.commit, config.baseline_head);
     }
-    if (fullRequired) {
-      errors.push("P0/P1、高风险或 full-everywhere finding 必须由验证阶段重跑 full");
+    if (mainAgentFullRequired) {
+      errors.push("P0/P1、高风险、full-everywhere 或 batched already_fixed finding 必须由验证阶段重跑 full");
     } else if (validException) {
       if (exception.baseline_head_ancestor !== true || exception.baseline_full_pass !== true) {
         errors.push("already_fixed baseline exception 必须记录 ancestry 与 baseline full pass 两项事实");
@@ -1203,8 +1701,8 @@ function validateVerificationEvidence(project, finding, config, filename, expect
       errors.push("already_fixed 默认必须运行 verification full；仅普通风险的 baseline ancestor finding 可例外");
     }
   } else if (finding.implementation_status === "fixed") {
-    if ((severityRequiresFull || tieringRequiresFull) && !verificationFull) {
-      errors.push("P0/P1、高风险或 full-everywhere finding 必须由验证阶段重跑 full");
+    if ((severityRequiresFull || tieringRequiresFull || mainVerification) && !verificationFull) {
+      errors.push("P0/P1、高风险、full-everywhere 或 batched already_fixed finding 必须由验证阶段重跑 full");
     }
   }
 
@@ -1222,6 +1720,13 @@ module.exports = {
   validateFullRun,
   validateQualityRun,
   validateFastRun,
+  validateFocusedSuite,
+  expandFocusedCommand,
+  validateBatchPendingEvidence,
+  batchResolutionReceipt,
+  batchGatesReady,
+  validateBatchResolution,
+  usesRoundFullGate,
   validateVerificationEvidence,
   validateAdjacentBatch,
   validateRoundRegression,

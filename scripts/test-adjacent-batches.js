@@ -46,28 +46,44 @@ function project(t) {
   })));
   save(state, { schema_version: 1, findings });
   const plan = (scope) => JSON.parse(cli("adjacent-plan", "--scope", scope));
-  let logNumber = 0;
+  let runNumber = 0;
   const execute = (scope) => {
     const selected = plan(scope);
+    const out = `.review-evidence/test-run-${++runNumber}`;
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
-    const [executable, ...args] = selected.command.split(" ");
-    assert.equal(executable, "node");
-    const run = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8", env });
+    const run = spawnSync(process.execPath, [CLI, "run-adjacent", "--scope", scope, "--out", out], { cwd: root, encoding: "utf8", env });
     assert.ifError(run.error);
-    const log = `.review-evidence/batch-${++logNumber}.log`;
-    write(log, `COMMAND=${selected.command}\n${run.stdout}${run.stderr}\nEXIT_CODE=${run.status}\n`);
-    // Node >= 23 defaults to the spec reporter; accept TAP and spec counts alike.
-    const count = run.stdout.match(/^(?:# tests|ℹ tests) (\d+)$/m);
-    const failed = run.stdout.match(/^(?:# fail|ℹ fail) (\d+)$/m);
-    assert.ok(count && failed, `test runner did not report actual test counts: ${run.stdout}${run.stderr}`);
-    return { ...selected, log, exit: run.status, testCount: Number(count[1]), failedCount: Number(failed[1]) };
+    assert.ok(fs.existsSync(path.join(root, out, "runs.json")),
+      `run-adjacent did not create a manifest (exit ${run.status})\n${run.stdout}\n${run.stderr}`);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, out, "runs.json"), "utf8"));
+    let testCount = 0, failedCount = 0;
+    for (const item of manifest.runs) {
+      const output = fs.readFileSync(path.join(root, item.log), "utf8");
+      const count = output.match(/^(?:# tests|ℹ tests) (\d+)$/m);
+      const failed = output.match(/^(?:# fail|ℹ fail) (\d+)$/m);
+      assert.ok(count && failed, `test runner did not report actual test counts: ${output}`);
+      testCount += Number(count[1]);
+      failedCount += Number(failed[1]);
+    }
+    return { ...selected, manifest: out + "/runs.json", log: manifest.runs[0]?.log, exit: run.status, testCount, failedCount };
   };
-  const record = (run, attempt = 1, commit = git("rev-parse", "HEAD")) => cli("record-final-adjacent-batch", "--attempt", String(attempt), "--status", run.exit ? "fail" : "pass", "--command", run.command, "--exit-status", String(run.exit), "--tree-hash", policy.gitTree(root, commit), "--tested-commit", commit, "--log", run.log, "--test-count", String(run.testCount), "--failed-count", String(run.failedCount), ...(run.exit ? ["--failed-finding", "R1-F001-FUNC"] : []));
-  const recordRound = (run) => cli("record-adjacent-batch", "--status", run.exit ? "fail" : "pass", "--command", run.command,
-    "--exit-status", String(run.exit ?? 0), "--tree-hash", policy.gitTree(root, "HEAD"), "--tested-commit", git("rev-parse", "HEAD"),
-    "--log", run.log, "--test-count", String(run.testCount), "--failed-count", String(run.failedCount ?? 0),
+  const record = (run, attempt = 1) => cli("record-final-adjacent-batch", "--attempt", String(attempt), "--status", run.exit ? "fail" : "pass",
+    ...(run.manifest ? ["--runs", run.manifest, "--counts", manifestCounts(run.manifest)] : legacyFlags(run)),
+    ...(run.exit ? ["--failed-finding", "R1-F001-FUNC"] : []));
+  const recordRound = (run) => cli("record-adjacent-batch", "--status", run.exit ? "fail" : "pass",
+    ...(run.manifest ? ["--runs", run.manifest, "--counts", manifestCounts(run.manifest)] : legacyFlags(run)),
     ...(run.exit ? ["--failed-finding", "R2-F001-FUNC"] : []));
+  const legacyFlags = (run) => ["--command", run.command, "--exit-status", String(run.exit ?? 0),
+    "--tree-hash", policy.gitTree(root, "HEAD"), "--tested-commit", git("rev-parse", "HEAD"), "--log", run.log,
+    "--test-count", String(run.testCount ?? 1), "--failed-count", String(run.failedCount ?? 0)];
+  const manifestCounts = (filename) => JSON.parse(fs.readFileSync(path.join(root, filename), "utf8")).runs.map(item => {
+    const output = fs.readFileSync(path.join(root, item.log), "utf8");
+    const total = output.match(/^(?:# tests|ℹ tests) (\d+)$/m)?.[1];
+    const failed = output.match(/^(?:# fail|ℹ fail) (\d+)$/m)?.[1];
+    assert.ok(total !== undefined && failed !== undefined, `test runner did not report actual test counts: ${output}`);
+    return `${total}/${failed}`;
+  }).join(",");
   const roundErrors = (number) => {
     const state = readState();
     const result = [];
@@ -102,12 +118,11 @@ test("round plan runs only that round; aggregate detects a regression in an earl
   assert.equal(aggregate.test_paths.length, 4);
   p.record(aggregate);
   assert.match(p.errors(), /尚未通过/);
+  p.adjudicate();
   p.write("src.js", "module.exports = n => n;\n");
   p.git("add", "src.js"); p.git("commit", "-qm", "repair regression");
   const repaired = p.execute("all");
   assert.equal(repaired.exit, 0);
-  assert.throws(() => p.record(repaired), /adjudication/);
-  p.adjudicate();
   p.record(repaired);
   assert.equal(p.errors(), "");
   const archived = fs.readFileSync(path.join(p.root, ".review-evidence/round-2/final-audit/attempt-1/adjacent-batch-attempt-1.md"), "utf8");
@@ -166,8 +181,12 @@ test("aggregate evidence rejects stale HEAD, changed tests, mismatched command a
   assert.match(p.errors(), /hash 不匹配/);
   p.git("commit", "--allow-empty", "-qm", "new HEAD with same tree");
   assert.match(p.errors(), /已过期/);
-  assert.throws(() => p.record(run, 1, oldHead), /当前 HEAD/);
-  assert.throws(() => p.record({ ...run, command: "node --test tests/review/verifications" }), /精确运行/);
+  assert.throws(() => p.record(run, 1, oldHead), /范围、轮次、attempt、HEAD/);
+  const forged = ".review-evidence/forged-runs.json";
+  const manifest = JSON.parse(fs.readFileSync(path.join(p.root, run.manifest), "utf8"));
+  manifest.runs[0].command += " unrelated.test.js";
+  p.write(forged, JSON.stringify(manifest));
+  assert.throws(() => p.record({ ...run, manifest: forged }), /运行回执/);
 });
 
 for (const scope of ["round", "all"]) {
@@ -235,13 +254,14 @@ for (const scope of ["round", "all"]) {
     const p = project(t);
     const record = scope === "all" ? p.record : p.recordRound;
     const plan = p.plan(scope);
-    const first = { ...plan, log: ".review-evidence/first.log", exit: 0, testCount: plan.test_paths.length, failedCount: 0 };
-    const env = { ...process.env };
-    delete env.NODE_TEST_CONTEXT;
-    execFileSync(process.execPath, [CLI, "run-logged", "--command", plan.command, "--log", first.log], { cwd: p.root, env });
+    const first = p.execute(scope);
     record(first);
     const copy = ".review-evidence/copy.log";
     fs.copyFileSync(path.join(p.root, first.log), path.join(p.root, copy));
+    const copiedManifest = ".review-evidence/copied-runs.json";
+    const copiedValue = JSON.parse(fs.readFileSync(path.join(p.root, first.manifest), "utf8"));
+    copiedValue.runs[0].log = copy;
+    p.write(copiedManifest, JSON.stringify(copiedValue));
     const file = plan.test_paths[0];
     const original = fs.readFileSync(path.join(p.root, file), "utf8");
     p.write(file, "require('node:test')('changed', () => require('node:assert').fail());\n");
@@ -249,39 +269,31 @@ for (const scope of ["round", "all"]) {
     assert.equal(failed.failedCount, 1);
     record(failed);
     const before = p.readState();
-    assert.throws(() => record(first), /独立.*日志|新的 --log/);
-    assert.throws(() => record({ ...first, log: copy }), /独立.*日志|新的 --log/);
+    assert.throws(() => record(first), /测试哈希|范围.*tree 或测试哈希/);
+    assert.throws(() => record({ ...first, manifest: copiedManifest }), /运行回执/);
     assert.deepEqual(p.readState(), before);
     p.write(file, original);
-    const retry = p.execute(scope);
-    assert.throws(() => record(retry), /adjudication/);
     p.adjudicate();
+    const retry = p.execute(scope);
     record(retry);
     assert.equal(scope === "all" ? p.errors() : p.roundErrors(2), "");
   });
 
-  test("adjacent " + scope + " cannot overwrite its own raw log with the generated report", (t) => {
+  test("adjacent " + scope + " pass cannot use a hand-written report or log", (t) => {
     const p = project(t);
     const plan = p.plan(scope);
     const report = ".review-evidence/round-2/" + (scope === "all" ? "final-audit/attempt-1/" : "") + "adjacent-batch.md";
-    const raw = "COMMAND=" + plan.command + "\nEXIT_CODE=0\n";
     const record = scope === "all" ? p.record : p.recordRound;
     const run = { ...plan, log: report, exit: 0, testCount: plan.test_paths.length, failedCount: 0 };
     assert.throws(() => p.cli("run-logged", "--log", report, "--command", "node --version"), /--log.*adjacent-batch/);
     assert.equal(fs.existsSync(path.join(p.root, report)), false);
+    const raw = "COMMAND=" + plan.command + "\nEXIT_CODE=0\n";
     p.write(report, raw);
     const before = p.readState();
-    assert.throws(() => record(run), /--log.*adjacent-batch\.md/);
+    assert.throws(() => record(run), /通过的相邻批测必须使用 run-adjacent/);
     assert.deepEqual(p.readState(), before);
     assert.equal(fs.readFileSync(path.join(p.root, report), "utf8"), raw);
-    const log = ".review-evidence/independent.log";
-    fs.linkSync(path.join(p.root, report), path.join(p.root, log));
-    assert.throws(() => record({ ...run, log }), /--log/);
-    fs.unlinkSync(path.join(p.root, report));
-    record({ ...run, log });
-    const batch = scope === "all" ? p.readState().final_audit.preflight_batches[0] : p.readState().rounds[1].adjacent_batch;
-    assert.equal(batch.log_sha256, policy.sha256File(path.join(p.root, log)));
-    assert.equal(scope === "all" ? p.errors() : p.roundErrors(2), "");
+    assert.equal(scope === "all" ? p.readState().final_audit.preflight_batches.length : p.readState().rounds[1].adjacent_batch, scope === "all" ? 0 : undefined);
   });
 }
 
@@ -314,23 +326,21 @@ test("the history index distinguishes independent files, hard links and copied r
 test("aggregate retries remember earlier rounds and allow identical independent unmarked logs", t => {
   const p = project(t);
   const plan = p.plan("all");
-  const run = { ...plan, exit: 0, testCount: plan.test_paths.length, failedCount: 0 };
-  const raw = "COMMAND=" + plan.command + "\nEXIT_CODE=0\n";
-  const prior = ".review-evidence/earlier.log";
-  p.write(prior, raw);
-  p.record({ ...run, log: prior });
+  p.record(p.execute("all"));
   const state = p.readState();
   state.current_round = state.rounds_consumed = 3;
   state.rounds.push({ ...state.rounds[1], round: 3 });
   p.save(state, p.readData());
-  const log = ".review-evidence/failed.log";
-  p.write(log, raw.replace("EXIT_CODE=0", "EXIT_CODE=1"));
-  p.record({ ...run, log, exit: 1, failedCount: 1 });
-  assert.throws(() => p.record({ ...run, log: prior }), /独立.*日志|新的 --log/);
-  const fresh = ".review-evidence/fresh.log";
-  p.write(fresh, raw);
+  const testPath = plan.test_paths[0];
+  const original = fs.readFileSync(path.join(p.root, testPath), "utf8");
+  p.write(testPath, "require('node:test')('failure', () => require('node:assert').fail());\n");
+  const failed = p.execute("all");
+  assert.equal(failed.exit, 1);
+  p.record(failed);
+  assert.throws(() => p.record(failed), /清单早于上次未通过的门禁/);
+  p.write(testPath, original);
   p.adjudicate();
-  p.record({ ...run, log: fresh });
+  p.record(p.execute("all"));
   assert.equal(p.errors(), "");
 });
 
@@ -584,6 +594,32 @@ test("grouped round and audit runs bind selectors, per-run counts, original logs
   assert.match(p.errors(), /日志哈希/);
 });
 
+test("a passing receipt is rejected while tracked source changed after its run", t => {
+  const p = project(t);
+  const run = p.execute("round");
+  assert.equal(run.exit, 0);
+  const original = fs.readFileSync(path.join(p.root, "src.js"));
+  p.write("src.js", "module.exports = n => n + 1;\n");
+  assert.throws(() => p.recordRound(run), error => /工作区必须保持干净/.test(String(error.stderr)));
+  assert.equal(p.readState().rounds[1].adjacent_batch, undefined);
+  fs.writeFileSync(path.join(p.root, "src.js"), original);
+  p.recordRound(run);
+  assert.equal(p.roundErrors(2), "");
+});
+
+test("executed batches reject forged manual logs for both round and audit scopes", t => {
+  const p = mixedProject(t);
+  const plan = p.plan("round");
+  const log = ".review-evidence/forged.log";
+  p.write(log, `COMMAND=${plan.groups[0].command}\nEXIT_CODE=0\n`);
+  const flags = ["--status", "pass", "--command", plan.groups[0].command, "--exit-status", "0", "--tree-hash", p.git("rev-parse", "HEAD^{tree}"),
+    "--tested-commit", p.git("rev-parse", "HEAD"), "--log", log, "--test-count", "1", "--failed-count", "0"];
+  assert.throws(() => p.cli("record-adjacent-batch", ...flags), /必须使用 run-adjacent.*runs\.json/);
+  assert.throws(() => p.cli("record-final-adjacent-batch", "--attempt", "1", ...flags), /必须使用 run-adjacent.*runs\.json/);
+  assert.equal(p.readState().rounds[1].adjacent_batch, undefined);
+  assert.deepEqual(p.readState().final_audit.preflight_batches, []);
+});
+
 test("an unregistered old manifest cannot replace a later failure after adjudication", t => {
   const p = mixedProject(t);
   const early = ".review-evidence/early";
@@ -708,13 +744,19 @@ test("project selectors use one flag per stem and reject collisions and unsafe l
   assert.throws(() => p.plan("all"), /Adjacent selector flag/);
   fs.writeFileSync(file, baseline.replace("node --test {test_paths}", "node runner.js {test_stems}") +
     "- Adjacent selector flag: --select\n");
-  p.write("runner.js", "require('node:assert/strict').deepEqual(process.argv.slice(2), " +
-    JSON.stringify(["--select", "r2_f001_func_adjacent_edge.test", "--select", "r2_f001_func_adjacent_normal.test"]) + ");\n");
+  p.write("runner.js", "const assert = require('node:assert/strict');\n" +
+    "const { spawnSync } = require('node:child_process');\n" +
+    "const expected = " + JSON.stringify(["--select", "r2_f001_func_adjacent_edge.test", "--select", "r2_f001_func_adjacent_normal.test"]) + ";\n" +
+    "assert.deepEqual(process.argv.slice(2), expected);\n" +
+    "const files = process.argv.slice(3).map(stem => 'tests/review/verifications/' + stem + '.js');\n" +
+    "const result = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit' });\n" +
+    "process.exit(result.status ?? 1);\n");
+  p.git("add", "runner.js"); p.git("commit", "-qm", "configure fixture runner");
   const plan = p.plan("round");
-  const log = ".review-evidence/selectors.log";
-  p.cli("run-logged", "--log", log, "--command", plan.command);
-  p.recordRound({ ...plan, log, testCount: 2 });
-  assert.equal(p.roundErrors(2), "");
+  const run = p.execute("round");
+  assert.equal(run.exit, 0);
+  p.recordRound(run);
+    assert.equal(p.roundErrors(2), "");
   const parsed = policy.parseBaselinePolicy(p.root).policy;
   const first = plan.test_paths[0];
   assert.throws(() => policy.expandAdjacentCommand(parsed, [first, first.replace(".js", ".ts")]), /重复/);
@@ -773,10 +815,10 @@ test("a batch log describes one command and its actual exit status", (t) => {
   const original = fs.readFileSync(path.join(p.root, run.log), "utf8");
   for (const marker of ["EXIT_CODE=1", "COMMAND=node --test unrelated.test.js"]) {
     p.write(run.log, original + marker + "\n");
-    assert.throws(() => p.record(run), /COMMAND|EXIT_CODE/);
+    assert.throws(() => p.record(run), /COMMAND|EXIT_CODE|日志哈希/);
   }
   p.write(run.log, original.replace("EXIT_CODE=0", "EXIT_CODE=2"));
-  assert.throws(() => p.record({ ...run, exit: 1, failedCount: 1 }), /EXIT_CODE/);
+  assert.throws(() => p.record(run), /日志哈希|EXIT_CODE/);
 });
 
 test("round full evidence rejects a fast command log before the result can be reused", (t) => {
@@ -812,11 +854,15 @@ test("a failed adjacent preflight retires a prior full pass even after a green r
   suite.tested_commit = p.git("rev-parse", "HEAD");
   p.write(dir + "/full.json", JSON.stringify({ full_suite: suite }));
   p.cli("record-round-regression", "--status", "pass", "--evidence", dir + "/full.json");
-  const run = p.execute("all");
-  p.write(dir + "/failed.log", "COMMAND=" + run.command + "\nEXIT_CODE=1\n");
-  p.record({ ...run, log: dir + "/failed.log", exit: 1, failedCount: 1 });
+  const testPath = p.plan("all").test_paths[0];
+  const originalTest = fs.readFileSync(path.join(p.root, testPath), "utf8");
+  p.write(testPath, "require('node:test')('intentional adjacent failure', () => require('node:assert').fail());\n");
+  const failedRun = p.execute("all");
+  assert.equal(failedRun.exit, 1);
+  p.record(failedRun);
+  p.write(testPath, originalTest);
   p.adjudicate();
-  p.record(run);
+  p.record(p.execute("all"));
   const state = p.readState();
   assert.equal(state.rounds[1].regression_gate, null);
   assert.equal(state.rounds[1].regression_gate_attempts.at(-1).status, "pass");
@@ -920,15 +966,12 @@ test("a final aggregate needs its own run even if the round had the same paths a
   for (const finding of data.findings) finding.adjacent_round = 2;
   p.save(state, data);
   const round = p.execute("round");
-  const token = "1234".repeat(8);
-  const raw = fs.readFileSync(path.join(p.root, round.log), "utf8");
-  p.write(round.log, raw.replace("\n", "\nREVIEWCTL_BEGIN=" + token + "\n") + "REVIEWCTL_END=" + token + "\n");
   p.recordRound(round);
-  assert.throws(() => p.record(round), /独立.*日志/);
-  const copy = ".review-evidence/copied.log";
-  fs.copyFileSync(path.join(p.root, round.log), path.join(p.root, copy));
-  assert.throws(() => p.record({ ...round, log: copy }), /独立.*日志/);
-  assert.throws(() => p.recordRound({ ...round, log: copy }), /新的 --log/);
+  assert.throws(() => p.record(round), /范围、轮次、attempt/);
+  const copy = ".review-evidence/copied-runs.json";
+  fs.copyFileSync(path.join(p.root, round.manifest), path.join(p.root, copy));
+  assert.throws(() => p.record({ ...round, manifest: copy }), /范围、轮次、attempt|运行回执/);
+  assert.throws(() => p.recordRound({ ...round, manifest: copy }), /独立运行|新的 --log|回执/);
   assert.equal(p.readState().final_audit.preflight_batches.length, 0);
   const final = p.execute("all");
   p.record(final);
@@ -936,8 +979,8 @@ test("a final aggregate needs its own run even if the round had the same paths a
   // Replay validation of persisted evidence that cites the earlier round run.
   const recorded = p.readState();
   const batch = recorded.final_audit.preflight_batches[0];
-  batch.log = round.log;
-  batch.log_sha256 = policy.sha256File(path.join(p.root, round.log));
+  batch.runs[0].log = round.log;
+  batch.runs[0].log_sha256 = policy.sha256File(path.join(p.root, round.log));
   fixtures.appendReport(p.root, ".review-evidence/round-2/final-audit/attempt-1/adjacent-batch.md", "Reviewctl Final Adjacent Batch Evidence", batch);
   p.save(recorded, p.readData());
   assert.match(p.errors(), /独立.*日志/);

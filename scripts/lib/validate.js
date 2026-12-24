@@ -19,7 +19,7 @@ const {
   validateState,
   validateFindings,
 } = require("./state");
-const { verifyViews } = require("./render");
+const { verifyViews, generatedReportFingerprint } = require("./render");
 const { wasAuthorized } = require("./authorization");
 const testPolicy = require("./test-policy");
 const optimisticEvidence = require("./optimistic-evidence");
@@ -177,7 +177,7 @@ function validateHandoff(project, file, round, roleSlugName, errors, data) {
     return;
   }
   if (!["complete", "partial", "blocked"].includes(handoff.review_status)) {
-    errors.push(`${label}: review_status 非法，可选 complete|partial|blocked`);
+    errors.push(`${label}: handoff 尚未填写或 review_status 非法，可选 complete|partial|blocked`);
   }
   if (String(handoff.round) !== String(round)) errors.push(`${label}: round 与目录不一致`);
   if (handoff.role_slug !== roleSlugName) errors.push(`${label}: role_slug 与目录不一致`);
@@ -186,6 +186,19 @@ function validateHandoff(project, file, round, roleSlugName, errors, data) {
   }
   for (const key of ["commands", "findings", "blockers", "uncovered_paths"]) {
     if (!Array.isArray(handoff[key])) errors.push(`${label}: ${key} 必须是数组`);
+  }
+  if (Array.isArray(handoff.commands)) {
+    handoff.commands.forEach((command, index) => {
+      const item = `${label}: commands[${index}]`;
+      if (!command || typeof command !== "object" || Array.isArray(command)) {
+        errors.push(`${item} 必须是含 command 和 exit_status 的对象`);
+        return;
+      }
+      if (typeof command.command !== "string" || !command.command.trim()) errors.push(`${item}.command 不能为空`);
+      if (!(Number.isSafeInteger(command.exit_status) || command.exit_status === "not_run")) {
+        errors.push(`${item}.exit_status 必须是整数或 not_run`);
+      }
+    });
   }
   if (!Array.isArray(handoff.findings)) return;
   for (const finding of handoff.findings) {
@@ -218,7 +231,9 @@ function validateHandoff(project, file, round, roleSlugName, errors, data) {
     if (finding.counterexample_file && (typeof finding.counterexample_file !== "string" || !exists(path.resolve(project, finding.counterexample_file)))) {
       errors.push(`${label}: ${id} counterexample_file 不存在`);
     }
-    if (finding.reproduction_file && finding.reproduction_file !== "none" && finding.reproduction_file !== "manual-steps.md") {
+    if (finding.reproduction_file !== undefined && finding.reproduction_file !== null && typeof finding.reproduction_file !== "string") {
+      errors.push(`${label}: ${id} reproduction_file 必须是字符串`);
+    } else if (finding.reproduction_file && finding.reproduction_file !== "none" && finding.reproduction_file !== "manual-steps.md") {
       const layout = testPolicy.readLayout(project);
       const candidate = String(finding.reproduction_file).replace(/\\/g, "/");
       if (path.posix.dirname(candidate) !== layout.root + "/candidates" ||
@@ -232,7 +247,7 @@ function validateHandoff(project, file, round, roleSlugName, errors, data) {
   }
 }
 
-function validateInbox(project, errors, data) {
+function validateInbox(project, errors, data, validatedHandoffs = new Set()) {
   const root = path.join(project, EVIDENCE);
   for (const roundName of listDirs(root)) {
     const roundMatch = roundName.match(/^round-(\d+)$/);
@@ -270,9 +285,14 @@ function validateInbox(project, errors, data) {
         if (!exists(handoffPath)) {
           errors.push(`${rel(project, dir)}: 缺少 handoff.json`);
         } else {
+          validatedHandoffs.add(path.resolve(handoffPath));
           const before = errors.length;
           validateHandoff(project, handoffPath, round, roleName, errors, data);
-          if (errors.length > before) errors[before] += "（模板见 references/agent-prompts.md 中的 handoff.json）";
+          if (errors.length > before) {
+            for (let index = before; index < errors.length; index += 1) {
+              errors[index] += "（模板见 references/agent-prompts.md 中的 handoff.json）";
+            }
+          }
         }
       }
     }
@@ -499,7 +519,7 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
     }
   }
   let verifiedCommit;
-  if (["pass", "fail", "inconclusive"].includes(finding.verification)) {
+  if (["pass", "batch_pending", "fail", "inconclusive"].includes(finding.verification)) {
     const verificationPath = path.join(evidenceDir, "verification-result.md");
     if (!exists(verificationPath)) {
       errors.push(`${label}: 缺少 verification-result.md`);
@@ -507,10 +527,11 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
       const verification = fs.readFileSync(verificationPath, "utf8");
       if (finding.verification === "pass" && finding.test_files?.length) {
         const evidence = testPolicy.parseJsonSection(verification, "Reviewctl Verification Evidence", "verification").value;
-        verifiedCommit = (evidence?.full_test_suite || evidence?.regression)?.tested_commit;
+        verifiedCommit = finding.batch_resolution?.tested_commit || (evidence?.full_test_suite || evidence?.regression)?.tested_commit;
       }
-      if (!verdictMatches(verification, finding.verification)) {
-        errors.push(`${label}: verification-result.md 的 Final Verdict 与 ${finding.verification} 不一致`);
+      const expectedVerdict = finding.verification === "pass" && finding.batch_resolution ? "batch_pending" : finding.verification;
+      if (!verdictMatches(verification, expectedVerdict)) {
+        errors.push(`${label}: verification-result.md 的 Final Verdict 与 ${expectedVerdict} 不一致`);
       }
       if (finding.manual === true && !/manual|人工复测/i.test(verification)) {
         errors.push(`${label}: manual findings 的 verification-result.md 缺少人工复测记录`);
@@ -534,7 +555,26 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
       }
     }
   }
-  if (finding.verification === "pass") {
+  if (finding.verification === "batch_pending" || (finding.verification === "pass" && finding.batch_resolution)) {
+    const expectedReportVerdict = finding.verification === "batch_pending" ? "batch_pending" : "batch_pending";
+    if (!exists(path.join(evidenceDir, "verification-result.md"))) {
+      errors.push(`${label}: batch_pending 缺少 verification-result.md`);
+    } else if (!verdictMatches(fs.readFileSync(path.join(evidenceDir, "verification-result.md"), "utf8"), expectedReportVerdict)) {
+      errors.push(`${label}: verification-result.md 必须保留 batch_pending verdict`);
+    }
+    if (finding.verification === "batch_pending") {
+      errors.push(...testPolicy.validateBatchPendingEvidence(project, finding,
+        path.join(evidenceDir, "verification-result.md"), {
+          // Registration performs a strict current-HEAD check in
+          // commandRecordVerification. Global validation must keep accepting
+          // that immutable replay receipt after later findings add commits.
+          historical: true,
+          requireRunner: true,
+          baseline: testPolicy.parseBaselinePolicy(project),
+        }));
+    }
+  }
+  if (["pass", "batch_pending"].includes(finding.verification)) {
     const adjacent = finding.adjacent_tests || [];
     if (adjacent.length < 2 && !finding.adjacent_reason) {
       errors.push(`${label}: pass 需要至少 2 个相邻测试或 adjacent_reason`);
@@ -591,7 +631,7 @@ function validateFindingFiles(project, finding, errors, state, layout = testPoli
   }
 }
 
-function validateFindingDirectories(project, data, errors) {
+function validateFindingDirectories(project, data, errors, allowStagedRound = null) {
   const ids = new Set((data.findings || []).map((finding) => finding.id));
   const root = path.join(project, EVIDENCE);
   for (const roundName of listDirs(root)) {
@@ -600,7 +640,9 @@ function validateFindingDirectories(project, data, errors) {
     const roundDir = path.join(root, roundName);
     for (const name of listDirs(roundDir)) {
       if (name === "inbox" || name === "final-audit" || name === "_testdata") continue;
-      if (FINDING_ID.test(name) && !ids.has(name)) {
+      const stagedForCurrentAdjudication = Number(roundMatch[1]) === allowStagedRound &&
+        new RegExp(`^R${allowStagedRound}-F\\d{3}-(?:SEC|FUNC|REL|API|PERF|UX|OPS|PROD)$`).test(name);
+      if (FINDING_ID.test(name) && !ids.has(name) && !stagedForCurrentAdjudication) {
         errors.push(`${rel(project, path.join(roundDir, name))}: 目录存在但 findings.json 没有对应条目`);
       }
     }
@@ -653,7 +695,7 @@ function validateRounds(state, errors) {
 
 // Reconcile identities as well as totals: a plausible aggregate must never hide
 // an omitted candidate or an invented canonical finding.
-function countRoundCandidates(project, round, data, errors) {
+function countRoundCandidates(project, round, data, errors, validatedHandoffs = new Set()) {
   const label = `round ${round.round}: candidate accounting`;
   const root = path.join(project, EVIDENCE, `round-${round.round}`);
   const candidates = new Map();
@@ -665,7 +707,9 @@ function countRoundCandidates(project, round, data, errors) {
   const readHandoff = (file, role) => {
     if (!exists(file)) return;
     const handoff = readJsonSafe(file);
-    validateHandoff(project, file, round.round, role, errors, data);
+    if (!validatedHandoffs.has(path.resolve(file))) {
+      validateHandoff(project, file, round.round, role, errors, data);
+    }
     if (!Array.isArray(handoff?.findings)) return;
     handoffRoles.add(role);
     if (["complete", "partial"].includes(handoff.review_status)) reviewedRoles.add(role);
@@ -764,9 +808,9 @@ function countRoundCandidates(project, round, data, errors) {
   };
 }
 
-function validateRoundCandidates(project, round, data, errors, currentRound = null) {
+function validateRoundCandidates(project, round, data, errors, currentRound = null, validatedHandoffs = new Set()) {
   const label = `round ${round.round}: candidate accounting`;
-  const expected = countRoundCandidates(project, round, data, errors);
+  const expected = countRoundCandidates(project, round, data, errors, validatedHandoffs);
   // Later adjudications can change severity/decision but not the closing snapshot.
   if (round.round !== currentRound) delete expected.new_in_scope_p0p1p2;
   for (const [key, value] of Object.entries(expected)) {
@@ -887,7 +931,7 @@ function validateAudits(project, state, errors, data, baseline) {
   }
 }
 
-function validateProject(project, config, state, data, parsedBaseline = testPolicy.parseBaselinePolicy(project), { requireBaseline = false } = {}) {
+function validateProject(project, config, state, data, parsedBaseline = testPolicy.parseBaselinePolicy(project), { requireBaseline = false, allowStagedFindingRound = null } = {}) {
   const errors = [];
   const warnings = [];
   errors.push(...validateConfig(config));
@@ -897,8 +941,16 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
     return { errors, warnings, coverage: coverage(data) };
   }
   errors.push(...verifyViews(project, state, config, data));
+  if (state.final_report_sha256) {
+    const reportPath = path.join(project, EVIDENCE, "final-report.md");
+    if (!exists(reportPath) || !fs.statSync(reportPath).isFile()) {
+      errors.push("final-report.md 缺失，无法核对最终报告指纹");
+    } else if (generatedReportFingerprint(fs.readFileSync(reportPath, "utf8")) !== state.final_report_sha256) {
+      errors.push("final-report.md 生成区 SHA-256 与 state.json 指纹不匹配；保留原报告并检查改动");
+    }
+  }
   for (const entry of state.optimistic_repairs) errors.push(...optimisticEvidence.archiveErrors(project, entry));
-  validateFindingDirectories(project, data, errors);
+  validateFindingDirectories(project, data, errors, allowStagedFindingRound);
   validateRounds(state, errors);
   const baselinePath = path.join(project, EVIDENCE, "baseline.md");
   const { policy: baselinePolicy, errors: policyErrors } = parsedBaseline;
@@ -925,11 +977,12 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
     }
   }
   const layout = baselinePolicy?.layout;
+  const validatedHandoffs = new Set();
   try {
     testPolicy.readLayout(project);
     validateAdjacentPaths(state.adjacent_registry.map(entry => entry.test_path), layout);
     validateTestDirectories(project, errors, layout);
-    validateInbox(project, errors, data);
+    validateInbox(project, errors, data, validatedHandoffs);
   } catch (error) {
     errors.push(error.message);
     return { errors, warnings, coverage: coverage(data) };
@@ -946,7 +999,7 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
         { requireCurrentHead: false, baseline });
     }
     if (round.status === "completed") {
-      validateRoundCandidates(project, round, data, errors, state.current_round);
+      validateRoundCandidates(project, round, data, errors, state.current_round, validatedHandoffs);
       const atDecision = round.round === state.current_round && state.current_phase === "round_decision";
       const incompleteReentry = state.current_phase === "report" && round.round === state.current_round &&
         currentAudit?.round === round.round && (state.rounds_consumed >= config.max_rounds || state.final_audit_attempt >= 3) &&
@@ -954,7 +1007,7 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
       const blockedExit = state.current_phase === "report" && round.round === state.current_round &&
         (round.adjacent_batch?.status === "blocked" || state.final_audit.blocked_attempt != null);
       const requirePass = !atDecision && !incompleteReentry && !blockedExit;
-      if (baselinePolicy?.tieringMode === "progressive" && (requirePass || round.regression_gate)) {
+      if (testPolicy.usesRoundFullGate(baselinePolicy) && (requirePass || round.regression_gate)) {
         // A failed run remains evidence for adjudication when HEAD advances.
         const requireCurrentHead = atDecision && round.regression_gate.status === "pass" &&
           !(archivedAudit && round.regression_gate.tested_commit === startedHead);
@@ -984,11 +1037,13 @@ function validateProject(project, config, state, data, parsedBaseline = testPoli
 
   for (const finding of data.findings) {
     validateFindingFiles(project, finding, errors, state, layout, git);
-    if (finding.verification === "pass" && finding.adjacent_tests?.some((file) => !state.adjacent_registry.some((entry) =>
+    if (["pass", "batch_pending"].includes(finding.verification) && finding.adjacent_tests?.some((file) => !state.adjacent_registry.some((entry) =>
       entry.test_path === file && entry.finding_id === finding.id && entry.round === finding.adjacent_round))) {
       errors.push(`${finding.id}: 已验证的相邻测试缺少对应登记`);
     }
-    if (finding.verification === "pass" && ["fixed", "already_fixed"].includes(finding.implementation_status)) {
+    if (finding.verification === "pass" && finding.batch_resolution) {
+      errors.push(...testPolicy.validateBatchResolution(project, finding, state, { baseline }));
+    } else if (finding.verification === "pass" && ["fixed", "already_fixed"].includes(finding.implementation_status)) {
       const verificationPath = path.join(path.resolve(project, finding.evidence_dir), "verification-result.md");
       errors.push(...testPolicy.validateVerificationEvidence(project, finding, config, verificationPath, null, { historical: true, baseline }));
     }

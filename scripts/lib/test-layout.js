@@ -154,7 +154,39 @@ function checkAdjacentFiles(project, paths, layout = DEFAULT_LAYOUT, allowMissin
   }
 }
 
+function findUntrackedDirectoryLinks(project, root) {
+  const found = [];
+  const pending = [path.resolve(root)];
+  const worktree = path.resolve(root);
+  while (pending.length) {
+    const directory = pending.pop();
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === ".git") continue;
+      const absolute = path.join(directory, entry.name);
+      const stat = fs.lstatSync(absolute);
+      if (stat.isSymbolicLink()) {
+        let directoryTarget = false;
+        try { directoryTarget = fs.statSync(absolute).isDirectory(); } catch { /* a dangling link cannot expose a directory tree */ }
+        if (!directoryTarget) continue;
+        const relative = path.relative(worktree, absolute).replace(/\\/g, "/");
+        let tracked = false;
+        try {
+          execFileSync("git", ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", relative], {
+            cwd: worktree, stdio: "ignore",
+          });
+          tracked = true;
+        } catch { /* untracked and ignored links are the unsafe cleanup case */ }
+        if (!tracked) found.push(relative);
+      } else if (stat.isDirectory()) {
+        pending.push(absolute);
+      }
+    }
+  }
+  return found.sort();
+}
+
 module.exports = {
   DEFAULT_ROOT, DEFAULT_LAYOUT, parseLayout, checkDirectory, checkLayout, checkIndex, projectClean, isReviewArtifact, canContainInlineTests,
   isCandidateTestFile, isReproductionTestFile, isAdjacentTestFile, isFormalTestFile, validateAdjacentPaths, checkAdjacentFiles,
+  findUntrackedDirectoryLinks,
 };

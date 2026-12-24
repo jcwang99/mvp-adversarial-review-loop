@@ -13,7 +13,7 @@
 | verification | 主代理用 `record-verification` 登记独立验证结果，再转移阶段。失败重修须重新登记实现，阻塞按[阶段手册 §4](phase-playbooks.md)处理。全部终结后 `advance --to round_decision`。 |
 | round_decision | progressive 先查 full 复用。执行本轮相邻计划。首次达阈值、到上限或终审补评完成后执行终审聚合计划，再 `advance --to final_audit`。空计划跳过。登记 `fail` 后先 `advance --to adjudication`，补记并裁决失败候选，再关轮重测。 |
 | final_audit | 盲扫落盘后同会话定向复核并独立 full。`record-audit` 后按输出显式 `advance --to adjudication` 或 `advance --to report`。部分结果无法补齐时登记 failed。 |
-| report | 只在此阶段 `finalize`。证据不足时报告 incomplete。 |
+| report | 只在此阶段 `finalize`。证据不足时用 `finalize --status incomplete --reason TEXT`，收尾后报告由 state 中的 SHA-256 指纹保护。 |
 
 ## 候选和观察
 
@@ -32,5 +32,5 @@
 ## 测试日志和相邻批测
 
 1. 每次执行用 `run-logged --log <新路径> --command "<完整命令>"`，质量检查加 `--quality`。登记时引用 `.review-evidence/` 内的原始日志，核对开头的 `COMMAND=`（质量用 `QUALITY_COMMAND=`）、末尾的 `EXIT_CODE=` 和配对的 `REVIEWCTL_BEGIN/END`。终端截断读原日志。不同 finding 的实现、质量检查和独立验证各用自己的日志。复制或改名仍属同次运行。轮末复用 full 走 `record-round-regression --reuse`。计数按实际用例核对。
-2. `adjacent-plan --scope round` 对应 `record-adjacent-batch`，`--scope all` 对应 `record-final-adjacent-batch --attempt K`。检查 `test_paths` 和 `groups`，用 `run-adjacent --scope round|all --out .review-evidence/NEW-DIR` 实跑，按[阶段手册 §5.3](phase-playbooks.md#53-相邻批测与终审前聚合)传 `--runs` 和 `--counts`。单组可继续传精确命令和独立日志。CLI 自动写 `adjacent-batch.md`，禁止把生成报告传给 `--log`。
+2. `adjacent-plan --scope round` 对应 `record-adjacent-batch`，`--scope all` 对应 `record-final-adjacent-batch --attempt K`。检查 `test_paths` 和 `groups`，所有已执行批测都用 `run-adjacent --scope round|all --out .review-evidence/NEW-DIR` 实跑，按[阶段手册 §5.3](phase-playbooks.md#53-相邻批测与终审前聚合)传 `--runs` 和 `--counts`，单组也一样。只有尚未执行的 `inconclusive` 和 `blocked` 可只传 `--reason`。CLI 自动写 `adjacent-batch.md`，禁止把生成报告传给 `--log`。
 3. 按[项目测试契约](evidence-structure.md#项目测试契约)填写 `Review test root`、`Test file patterns` 和相邻命令。`{test_paths}` 传相对路径，`{test_stems}` 传去掉最后一个扩展名的文件名。需逐个选取目标时在 `Adjacent selector flag` 填单个重复选项。无法一一映射时使用项目脚本。混合项目按后缀分别配置。无法执行时登记 `--status blocked --reason TEXT`，可重测或 `advance --to report` 后以 `incomplete` 收尾。测试失败先裁决。

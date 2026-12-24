@@ -15,7 +15,7 @@ PowerShell 用 & "[Node 可执行文件绝对路径]" "[reviewctl.js 绝对路�
 cmd 或 POSIX shell 用 "[Node 可执行文件绝对路径]" "[reviewctl.js 绝对路径]" help
 所有写入、补丁、测试和构建均指定分配目录。只读角色只写允许的证据或临时测试。候选不得改主树或在主树构建。
 仅用下发的 run-logged 命令生成日志。禁止手写、拼接、复制其他运行标记或声称未落盘的日志。返回前确认文件存在，核对原始输出、退出码和路径。
-脚本、工作目录或工具链有误时，交付原始报错与阻塞原因，保留现场。不得伪造测试结果或重置用户改动。
+脚本、工作目录或工具链有误时，交付原始报错与阻塞原因，保留现场。不得伪造测试结果或重置用户改动。 清理 worktree 时不得对含 junction/symlink 的依赖目录使用 `--force` 或递归删除，先核对 reparse point；无法确认时保留现场并登记阻塞。
 ~~~
 
 按[项目测试契约](evidence-structure.md#项目测试契约)把 `<root>` 和文件名换成实际值，示例只展示默认布局。附上对应的项目命令、缓存环境及磁盘预算。实现和验证还需要 severity、高风险路径、focused/impacted/fast/full 与质量命令、基线结果、长测 ID 和原始尺度。使用项目依赖和隔离数据，命令若会改写持久数据或触发未授权外部操作，记录阻塞。仅回传结论、证据路径和缺口。盲扫只摘录允许的输入和通用规则，主代理保存会话身份，不给审计会话读取历史证据的入口。
@@ -53,7 +53,7 @@ cmd 或 POSIX shell 用 "[Node 可执行文件绝对路径]" "[reviewctl.js 绝�
 **证据文档**（仍在 .review-evidence/ 中）：
 - counterexample.md：`.review-evidence/round-[N]/inbox/[role-slug]/[临时_id]/counterexample.md`
 - output.log：完整命令输出，不要粘贴到回复或 counterexample.md 中
-- 每个主代理分配的 inbox 都要在 `meta.json` 旁写入 `handoff.json`。新增候选请主代理用 `new-inbox` 分配路径。零发现也要交付首个 inbox。
+- 每个主代理分配的 inbox 都由 `reviewctl new-inbox` 在 `meta.json` 旁预建 `handoff.json` 骨架。代理补全骨架后交付路径。零发现也要将首个 inbox 的状态改为 complete 并交付。
 
 **运行 reproduction**。从分配的 worktree 使用通用交接里的 `run-logged` 命令，在 `--command` 内指定单个临时测试，例如 `pnpm vitest run tests/review/candidates/r1_sec_001.test.js`，日志写入本候选的 `output.log`。
 
@@ -74,7 +74,7 @@ role_slug: "<role-slug>"
 scope_checked: "<scope summary>"
 commands:
   - command: "<command>"
-    exit_status: "<exit code or not_run>"
+    exit_status: 0 # integer or not_run, do not quote numeric values
 findings:
   - finding_id: "<role-local temporary ID>"
     severity: "P0 | P1 | P2 | P3"
@@ -85,7 +85,7 @@ findings:
     counterexample_file: ".review-evidence/round-[N]/inbox/[role-slug]/[临时_id]/counterexample.md"
     reproduction_file: "<root>/candidates/[按模板生成的文件名] | manual-steps.md | none"
     reproduction_command: "<command | manual | not_run>"
-    reproduction_exit_status: "<exit code | manual | not_run>"
+    reproduction_exit_status: 0 # actual integer; use manual or not_run when applicable
     reproduction_status: "observed | not_observed | blocked | not_run"
 blockers: []
 uncovered_paths: []
@@ -429,7 +429,7 @@ blockers: []
 
 ## 5. 实现代理（Implementation Agent）
 
-发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。bounded 候选按阶段手册 §3.0 替换正式提交和交付要求。先在候选根目录执行主代理从 `optimistic-start` 取得的 `optimistic-check` 命令，核对分支和 attempt。只显式暂存源码、正式测试及必要配置，排除证据和临时用例。确认 RED 并在分配的分支提交候选后，再在该 worktree 对候选 HEAD 用 `run-logged --candidate` 预检。测试按 progressive / default / full-everywhere 分别用 fast / impacted / full，适用的质量命令另加 `--quality`，baseline 已明确 `not_applicable` 时省略。返回完整 SHA、变更路径和本次预检日志。主代理负责提升，集成后再走正式门禁。
+发送 `tdd-and-commit.md` 的“实现代理任务模板”，附上本 finding 的反例、baseline 测试策略和工作目录。bounded 候选按阶段手册 §3.0 替换正式提交和交付要求。先在候选根目录执行主代理从 `optimistic-start` 取得的 `optimistic-check` 命令，核对分支和 attempt。只显式暂存源码、正式测试及必要配置，排除证据和临时用例。确认 RED 并在分配的分支提交候选后，再在该 worktree 对候选 HEAD 用 `run-logged --candidate` 预检。测试按 batched / progressive / default / full-everywhere 分别用 focused / fast / impacted / full，适用的质量命令另加 `--quality`，baseline 已明确 `not_applicable` 时省略。batched 的 optimistic-check 会在候选提交后输出精确 focused 命令。返回完整 SHA、变更路径和本次预检日志。主代理负责提升，集成后再走正式门禁。
 
 正式实现报告写入 finding 目录的 `implementation-result.md`。记录 RED、GREEN、正式测试路径和提交；按 `evidence-structure.md` 的 `Reviewctl GREEN Evidence` 格式保存机器证据。手工复现写明 Manual 步骤。与用户改动无法安全分离时，报告 `prepared` 并提供 `Manual Merge Guidance`（冲突文件、补丁、合并步骤、验证命令和风险）。
 
@@ -442,18 +442,18 @@ blockers: []
 
 1. 按 changed files 和 baseline 高风险路径独立判断风险，影响不明按 high。核对修复前证据的 commit、tree 和测试文件 SHA-256。P0/P1、高风险或证据无法核对时，在修复前提交的独立 worktree 重放。隔离失败则报告阻塞并保留用户工作区。
 2. 在修复后的 HEAD 重放原始反例，检查断言是否覆盖 claim。手工 finding 独立执行 manual-steps.md，将观察结果写入 `## Manual` 或 `## 人工复测`。already_fixed 核对已提交的正式测试或手工证据，有历史修复 SHA 时核对提交。
-3. 按 SKILL.md §1 的表运行 impacted 或 full。progressive 普通 P2/P3 核对 GREEN fast 后运行 impacted。高风险、P0/P1、full-everywhere 由你独立运行 full。already_fixed 的 baseline ancestor 例外见 tdd-and-commit.md。实现阶段应通过的门禁失败或证据无效时，将问题交回主代理。
+3. 按 SKILL.md §1 的表执行验证。batched 普通 P2/P3 核对实现阶段已通过的 focused GREEN 证据，重放修复后的反例并编写相邻测试，然后登记 `batch_pending`，不要再次逐项运行 focused 或 full。progressive 普通 P2/P3 核对 GREEN fast 后优先运行 focused，无法可靠按正式测试路径选择时退回 impacted。高风险、P0/P1、full-everywhere 由你独立运行 full。already_fixed 的 baseline ancestor 例外见 tdd-and-commit.md。实现阶段应通过的门禁失败或证据无效时，将问题交回主代理。
 4. 正常和边界用例各写一个文件，放入 <root>/verifications/。将 r{round}_f{num}_{slug}_adjacent_{case} 套入下发模板，轮次和三位编号取自原 finding ID。重验用新文件名，保留历史用例。无法生成时说明原因。
-5. 在 finding 目录写 verification-result.md，包含 Final Verdict、修复前后结果、风险判断及 Reviewctl Verification Evidence JSON；精确字段见 evidence-structure.md。impacted 须说明传递反向依赖闭包，独立 full 须填写 full_test_suite 和实际 tested_commit。单次 full 使用独立日志，以便轮末核对同一次运行。
+5. 在 finding 目录写 verification-result.md，包含 Final Verdict、修复前后结果、风险判断及 Reviewctl Verification Evidence JSON；精确字段见 evidence-structure.md。batched 普通 P2/P3 用该文档的 `batch_pending` 模板，不填写逐项 `regression`，并记录反例重放的真实命令、提交、tree、计数和日志。impacted 须说明传递反向依赖闭包，独立 full 须填写 full_test_suite 和实际 tested_commit。单次 full 使用独立日志，以便轮末核对同一次运行。
 ~~~
 
 返回简短 YAML。详细命令、计数和哈希保存在上述报告。
 
 ~~~yaml
 finding_id: "[标准 ID]"
-verdict: "pass | fail | inconclusive"
+verdict: "pass | batch_pending | fail | inconclusive"
 risk_assessment: "normal | high"
-regression_scope: "impacted | full"
+regression_scope: "focused | impacted | full | not_run"
 adjacent_tests: []
 adjacent_reason: ""
 verification_evidence_path: "[报告路径]"
@@ -511,13 +511,13 @@ findings:
   - finding_id: "FA-001"  # 使用 FA- 前缀
     severity: "P0 | P1 | P2 | P3"
     claim: "<observable behavior>"
-    kind: "defect | spec-gap | risk | regression"
+    kind: "defect | spec-gap | risk | preference"
     confidence: "high | medium | low"
     evidence_dir: ".review-evidence/round-[N]/final-audit/attempt-[K]/inbox/FA-001/"
     counterexample_file: ".review-evidence/round-[N]/final-audit/attempt-[K]/inbox/FA-001/counterexample.md"
     reproduction_file: "<root>/candidates/[按模板生成的终审文件名] | manual-steps.md | none"
     reproduction_command: "<command | manual | not_run>"
-    reproduction_exit_status: "<exit code | manual | not_run>"
+    reproduction_exit_status: 0 # actual integer; use manual or not_run when applicable
     reproduction_status: "observed | not_observed | blocked | not_run"
 blockers: []
 uncovered_paths: []
